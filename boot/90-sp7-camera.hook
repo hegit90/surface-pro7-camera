@@ -1,0 +1,14 @@
+[Trigger]
+Type = Path
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Target = usr/lib/modules/*/build/include/
+Target = usr/lib/modules/*/vmlinuz
+
+[Action]
+Description = Building the Surface Pro 7 camera driver for every kernel...
+When = PostTransaction
+Depends = gcc
+Depends = make
+Exec = /usr/local/sbin/sp7cam auto

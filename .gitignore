@@ -1,0 +1,17 @@
+*.o
+*.ko
+*.mod
+*.mod.c
+*.cmd
+.tmp_versions/
+Module.symvers
+modules.order
+make.log
+tests/out/
+# Never commit these: the firmware is Microsoft's, the keys are yours.
+*.bin
+*.msi
+*.pem
+*.der
+*.key
+!certs/microsoft-roots.pem

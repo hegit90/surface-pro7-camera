@@ -1,0 +1,18 @@
+[Unit]
+Description=Build the Surface Pro 7 camera driver for a new kernel
+# %v is the running kernel. Skipped when its driver already exists.
+ConditionPathExists=/sys/bus/pci/devices/0000:00:05.0
+ConditionPathExists=!/lib/modules/%v/updates/sp7-camera/intel-ipu4.ko
+After=local-fs.target
+Before=sp7-camera.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sp7cam build-running
+TimeoutStartSec=900
+Nice=10
+PrivateNetwork=yes
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

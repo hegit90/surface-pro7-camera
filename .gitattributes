@@ -1,0 +1,4 @@
+*.patch -text -whitespace
+*.sh text eol=lf
+sp7cam text eol=lf
+boot/* text eol=lf

@@ -1,0 +1,7 @@
+# Surface Pro 7 cameras: root only until "sudo sp7cam unlock".
+# Runs before 73-seat-late.rules, which would give the logged-in user access.
+#
+# The IPU's child devices are matched by name as well as by PCI address: older
+# builds of this driver renamed the PCI device, which changed the path that udev
+# is told and made a rule on the address alone miss.
+ACTION!="remove", SUBSYSTEM=="video4linux|media", DEVPATH=="*/0000:00:05.0/*|*/intel-ipu*", TAG-="uaccess", TAG-="seat", GROUP="root", MODE="0600"

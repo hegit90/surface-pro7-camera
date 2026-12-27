@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# verify-microsoft FILE - succeed only if FILE carries a valid signature by
+# Microsoft Corporation that chains to one of the two pinned Microsoft roots.
+set -uo pipefail
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+ROOTS=${ROOTS:-$HERE/../certs/microsoft-roots.pem}
+file=${1:?usage: verify-microsoft FILE}
+command -v osslsigncode >/dev/null || { echo "osslsigncode is not installed" >&2; exit 1; }
+
+check() {
+	osslsigncode verify -CAfile "$ROOTS" -TSA-CAfile "$ROOTS" "$@" -in "$file" 2>&1
+}
+
+# Microsoft renews signing certificates every year or so, so the one on this
+# package may have expired since. If the timestamp cannot vouch for it, judge
+# the certificate as of the package's release (1 October 2025).
+out=$(check); rc=$?
+if [ "$rc" -ne 0 ]; then
+	out2=$(check -ignore-timestamp -time 1759276800) && { out=$out2; rc=0; }
+fi
+if grep -qi 'certificate revoked' <<<"$out"; then
+	echo "REFUSED: the signing certificate was revoked" >&2; exit 1
+fi
+if [ "$rc" -ne 0 ]; then
+	echo "REFUSED: no valid Microsoft signature on $(basename "$file")" >&2
+	grep -iE 'error|mismatch|get CRL|no signature|verification:' <<<"$out" | sort -u | head -6 >&2
+	grep -qiE 'get CRL' <<<"$out" &&
+		echo "The revocation list could not be downloaded; check the network and retry." >&2
+	exit 1
+fi
+# Every signature on the file must be good, and every signer must be Microsoft
+# itself: a valid signature by somebody else must not hide behind another one.
+if grep -q 'Signature verification: failed' <<<"$out"; then
+	echo "REFUSED: one of the signatures is not valid" >&2; exit 1
+fi
+signers=$(awk '/Signer.s certificate:/ {f=1} f && /Subject:/ {print; f=0}' <<<"$out")
+[ -n "$signers" ] || { echo "REFUSED: cannot read the signer" >&2; exit 1; }
+if grep -vqE '/O=Microsoft Corporation/|O ?= ?Microsoft Corporation,' <<<"$signers"; then
+	echo "REFUSED: signed by someone else:" >&2
+	echo "$signers" >&2
+	exit 1
+fi
+echo "signature valid: $(head -1 <<<"${signers#*Subject:}")"

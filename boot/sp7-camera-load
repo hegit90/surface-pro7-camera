@@ -1,0 +1,81 @@
+#!/bin/sh
+# Load the Surface Pro 7 IPU4P camera stack (run by sp7-camera.service).
+# If a protection is not in place, the cameras stay off.
+set -eu
+IPU=0000:00:05.0
+DEV=/sys/bus/pci/devices/$IPU
+FW=/lib/firmware/ipu4p_cpd.bin
+PIN=/etc/sp7-camera/firmware.sha256
+CONF=/etc/sp7-camera/isolation
+log() { echo "sp7-camera: $*"; }
+die() { log "REFUSED: $*"; exit 1; }
+
+[ -e "$DEV" ] || { log "no IPU at $IPU, nothing to do"; exit 0; }
+
+case "$(modinfo -n intel_ipu4 2>/dev/null || true)" in
+*/updates/sp7-camera/*) ;;
+*) die "no driver for kernel $(uname -r); run: sudo sp7cam rebuild" ;;
+esac
+
+# 1. The firmware must be the file that was pinned at install time.
+[ -s "$FW" ] || die "missing $FW"
+[ -s "$PIN" ] || die "missing $PIN; run install again"
+sha256sum --status -c "$PIN" || die "$FW changed since it was installed"
+
+# 2. IOMMU. "strict" (default): the camera processor only reaches memory that
+#    the driver mapped for it. "off": it can reach all of RAM.
+ISOLATION=strict
+if [ -r "$CONF" ] && grep -qx 'ISOLATION=off' "$CONF"; then ISOLATION=off; fi
+
+if [ -e "$DEV/driver" ]; then
+	log "driver already bound; IOMMU type $(cat "$DEV/iommu_group/type" 2>/dev/null || echo none)"
+elif [ "$ISOLATION" = off ]; then
+	log "WARNING: isolation is off, camera firmware can reach all memory"
+	if [ -e "$DEV/iommu_group/type" ] &&
+	   [ "$(cat "$DEV/iommu_group/type")" != identity ]; then
+		echo identity > "$DEV/iommu_group/type"
+	fi
+else
+	[ -e "$DEV/iommu_group/type" ] ||
+		die "the IOMMU is not active; boot with intel_iommu=on"
+	# DMA = translated, and access is revoked at once when a buffer is freed.
+	if [ "$(cat "$DEV/iommu_group/type")" != DMA ]; then
+		echo DMA > "$DEV/iommu_group/type" ||
+			log "WARNING: could not switch to strict mode"
+	fi
+	type=$(cat "$DEV/iommu_group/type")
+	case "$type" in
+	DMA) log "isolated by the IOMMU (strict)" ;;
+	DMA-FQ) die "isolation is only lazy: access to freed memory ends late" ;;
+	*) die "IOMMU group type is '$type', not translating" ;;
+	esac
+fi
+
+# 3. The sensors must be the DKMS builds. Swap in-kernel copies that loaded first.
+for m in ov5693 ov8865; do
+	[ -d "/sys/module/$m" ] || continue
+	want=$(modinfo -F srcversion "$m" 2>/dev/null || true)
+	have=$(cat "/sys/module/$m/srcversion" 2>/dev/null || true)
+	if [ -n "$want" ] && [ "$want" != "$have" ]; then
+		log "replacing in-kernel $m"
+		modprobe -r "$m" || true
+	fi
+done
+modprobe -a ov5693 ov8865	# ov7251 (IR) is disabled in modprobe.d
+
+# 4. IPU core; softdeps pull in ipu-bridge, the CSS libraries, ISYS and PSYS.
+modprobe intel_ipu4
+modprobe surfacepro7_acpi
+
+n=0
+while [ ! -e /dev/media0 ] && [ "$n" -lt 20 ]; do sleep 1; n=$((n + 1)); done
+[ -e /dev/media0 ] || { log "no /dev/media0 after 20 s; run: sp7cam status"; exit 1; }
+
+# 5. Trust the devices, not the udev rule that should have locked them.
+udevadm settle || true
+if ! /usr/local/sbin/sp7-camera-access verify; then
+	/usr/local/sbin/sp7-camera-access lock || true
+	log "ERROR: the cameras did not start locked; closed them now, but a login may open them again"
+	exit 1
+fi
+log "ready and locked: /dev/media0"

@@ -1,0 +1,78 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# sp7-camera-access unlock USER [MINUTES] | lock | verify
+set -euo pipefail
+IPU=/0000:00:05.0/
+STATE=/run/sp7-camera.unlocked
+[ "$(id -u)" -eq 0 ] || { echo "run with sudo" >&2; exit 1; }
+
+nodes() {
+	local d
+	for d in /sys/class/video4linux/* /sys/bus/media/devices/*; do
+		[ -e "$d" ] || continue
+		case "$(readlink -f "$d")" in
+		*"$IPU"*) [ -c "/dev/${d##*/}" ] && echo "/dev/${d##*/}" ;;
+		esac
+	done
+	return 0
+}
+
+# PipeWire looks for cameras when it starts, and keeps them open.
+restart_pipewire() {
+	local uid
+	uid=$(id -u "$1") || return 0
+	[ -d "/run/user/$uid" ] || return 0
+	runuser -u "$1" -- env "XDG_RUNTIME_DIR=/run/user/$uid" \
+		systemctl --user try-restart pipewire.service wireplumber.service || true
+}
+
+case "${1:-}" in
+unlock)
+	user=${2:?user}; min=${3:-60}
+	case "$min" in ''|*[!0-9]*) echo "minutes must be a number" >&2; exit 2 ;; esac
+	[ "$min" -ge 1 ] || { echo "minutes must be at least 1" >&2; exit 2; }
+	id -u "$user" >/dev/null
+	mapfile -t list < <(nodes)
+	[ "${#list[@]}" -gt 0 ] || { echo "no camera devices; see: sp7cam status" >&2; exit 1; }
+	# The timer comes first: without it the cameras are not opened.
+	systemctl stop sp7-camera-relock.timer 2>/dev/null || true
+	systemd-run --quiet --collect --unit=sp7-camera-relock --on-active="${min}m" \
+		/usr/local/sbin/sp7-camera-access lock
+	setfacl -m "u:$user:rw" "${list[@]}"
+	echo "$user" > "$STATE"
+	restart_pipewire "$user"
+	echo "Cameras unlocked for $user for $min minute(s)." ;;
+lock)
+	mapfile -t list < <(nodes)
+	if [ "${#list[@]}" -gt 0 ]; then
+		setfacl -b "${list[@]}"
+		chown root:root "${list[@]}"
+		chmod 600 "${list[@]}"
+	fi
+	if [ -s "$STATE" ]; then restart_pipewire "$(cat "$STATE")"; fi
+	rm -f "$STATE"
+	# Closing the door does not evict a program that is already inside.
+	if [ "${#list[@]}" -gt 0 ] && command -v fuser >/dev/null &&
+	   fuser "${list[@]}" >/dev/null 2>&1; then
+		echo "WARNING: a program still has the camera open:" >&2
+		fuser -v "${list[@]}" >&2 || true
+		exit 1
+	fi
+	echo "Cameras locked." ;;
+verify)
+	# Look at the devices themselves. Succeeds only if every one is root-only
+	# and nothing is left that would open them at the next login.
+	mapfile -t list < <(nodes)
+	[ "${#list[@]}" -gt 0 ] || { echo "no camera devices" >&2; exit 1; }
+	bad=0
+	for n in "${list[@]}"; do
+		if [ "$(stat -c '%u %a' "$n")" != "0 600" ]; then
+			echo "OPEN: $n ($(stat -c '%U:%G %a' "$n"))"; bad=1
+		fi
+		if udevadm info -q property -n "$n" | grep -q '^CURRENT_TAGS=.*:uaccess:'; then
+			echo "OPEN AT LOGIN: $n"; bad=1
+		fi
+	done
+	exit "$bad" ;;
+*) echo "usage: sp7-camera-access unlock USER [MINUTES] | lock | verify" >&2; exit 2 ;;
+esac

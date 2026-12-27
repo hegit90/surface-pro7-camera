@@ -1,0 +1,530 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# sp7cam - install and manage the Surface Pro 7 (IPU4P) camera driver.
+set -euo pipefail
+
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+PKG=sp7-camera
+KVER=${KVER:-$(uname -r)}
+LIB=/usr/local/lib/sp7-camera
+FW=/lib/firmware/ipu4p_cpd.bin
+ETC=/etc/sp7-camera
+PIN=$ETC/firmware.sha256
+KEY=$ETC/signing-key.pem
+CRT=$ETC/signing-cert.der
+CONF=$ETC/isolation
+IPU_DEV=/sys/bus/pci/devices/0000:00:05.0
+MODULES="intel_ipu4 intel_ipu4_isys intel_ipu4_psys intel_ipu4_isys_csslib
+	intel_ipu4_psys_csslib ov5693 ov8865 ov7251 surfacepro7_acpi"
+
+say()  { printf '%s\n' "$*"; }
+ok()   { printf '  ok    %s\n' "$*"; }
+bad()  { printf '  FAIL  %s\n' "$*"; FAILS=$((FAILS + 1)); }
+note() { printf '  note  %s\n' "$*"; }
+die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+need_root() { [ "$(id -u)" -eq 0 ] || die "run this with sudo"; }
+
+distro() {
+	local ID="" ID_LIKE=""
+	# shellcheck disable=SC1091
+	[ -r /etc/os-release ] && . /etc/os-release
+	case " $ID $ID_LIKE " in
+	*" arch "*)                echo arch ;;
+	*" debian "*|*" ubuntu "*) echo debian ;;
+	*" fedora "*)              echo fedora ;;
+	*)                         echo other ;;
+	esac
+}
+
+# Ask the firmware directly; mokutil may not be installed yet.
+secure_boot_on() {
+	local v
+	for v in /sys/firmware/efi/efivars/SecureBoot-*; do
+		[ -r "$v" ] || return 1
+		[ "$(od -An -t u1 -j 4 -N 1 "$v" | tr -d ' ')" = 1 ]
+		return
+	done
+}
+
+# Secure Boot alone does not make every kernel refuse unsigned modules.
+sig_enforced() {
+	grep -qx Y /sys/module/module/parameters/sig_enforce 2>/dev/null ||
+		grep -qE '\[(integrity|confidentiality)\]' /sys/kernel/security/lockdown 2>/dev/null
+}
+
+installed_versions() {
+	command -v dkms >/dev/null || return 0
+	dkms status -m "$PKG" 2>/dev/null | sed -nE "s#^$PKG/([^,: ]+).*#\1#p" | sort -u
+}
+
+# Read-only. Changes nothing.
+cmd_check() {
+	FAILS=0
+	local id maj
+	say "Hardware"
+	id="$(cat "$IPU_DEV/vendor" 2>/dev/null || true):$(cat "$IPU_DEV/device" 2>/dev/null || true)"
+	case "$id" in
+	0x8086:0x8a19) ok "IPU4P found (8086:8a19): this is a Surface Pro 7" ;;
+	0x8086:0x9a19) bad "this is an IPU6 machine (Surface Pro 7+). This driver is NOT for it" ;;
+	*)             bad "no IPU4P at 0000:00:05.0 (found '$id')" ;;
+	esac
+
+	say "Kernel $KVER"
+	maj=${KVER%%.*}
+	case "$maj" in ''|*[!0-9]*) maj=0 ;; esac
+	if [ "$maj" -ge 7 ]; then ok "7.x kernel"; else bad "needs a 7.x kernel"; fi
+	if [ -f "/lib/modules/$KVER/build/Makefile" ]; then ok "kernel headers present"
+	else bad "headers for $KVER are missing (install your kernel's headers package)"; fi
+	if [ -f "/lib/modules/$KVER/build/.config" ] || [ -f "/lib/modules/$KVER/build/include/config/auto.conf" ]; then
+		if grep -qs '^CONFIG_ARCH_HAS_DMA_OPS=y' \
+			"/lib/modules/$KVER/build/.config" \
+			"/lib/modules/$KVER/build/include/config/auto.conf"; then ok "ARCH_HAS_DMA_OPS enabled"
+		else bad "kernel built without ARCH_HAS_DMA_OPS: the driver cannot compile on it"; fi
+	fi
+	local m
+	for m in ipu_bridge videobuf2_dma_contig intel_skl_int3472_discrete; do
+		if modinfo -k "$KVER" "$m" >/dev/null 2>&1; then ok "$m available"
+		else bad "$m missing: use the linux-surface kernel"; fi
+	done
+
+	say "Tools"
+	for m in make gcc curl msiextract osslsigncode openssl setfacl; do
+		if command -v "$m" >/dev/null; then ok "$m"
+		elif [ "$m" = osslsigncode ] && [ "$(distro)" = arch ] &&
+		     ! pacman -Si osslsigncode >/dev/null 2>&1; then
+			bad "osslsigncode missing; it is in the AUR, so 'install' cannot add it (see README)"
+		else note "$m not installed yet ('install' adds it)"; fi
+	done
+
+	say "Security"
+	if secure_boot_on; then
+		ok "Secure Boot is on: the modules will be signed"
+		if [ "$(distro)" = arch ] && ! compgen -G '/sys/firmware/efi/efivars/MokListRT-*' >/dev/null; then
+			bad "no shim: this system cannot enrol a module signing key"
+		fi
+		sig_enforced || note "this kernel still accepts unsigned modules (add module.sig_enforce=1 once all yours are signed)"
+	else
+		note "Secure Boot is off. Do NOT just switch it on: first sign your boot loader and kernel, or the system will not start"
+	fi
+	if [ -e "$IPU_DEV/iommu_group/type" ]; then
+		ok "IOMMU active: the camera processor can be isolated"
+	elif grep -qw 'intel_iommu=on' /proc/cmdline; then
+		bad "intel_iommu=on is set but the IOMMU is still not active: check for DMAR lines in the kernel log"
+	else
+		bad "IOMMU not active: add intel_iommu=on to the kernel command line"
+	fi
+
+	say ""
+	if [ "$FAILS" -eq 0 ]; then say "Ready to install."
+	else say "$FAILS problem(s) to fix first."; return 1; fi
+}
+
+install_packages() {
+	case "$(distro)" in
+	arch)
+		# No -y: refreshing without a full upgrade is unsafe on Arch.
+		if pacman -Si osslsigncode >/dev/null 2>&1; then
+			pacman -S --needed --noconfirm osslsigncode
+		fi
+		pacman -S --needed --noconfirm base-devel curl msitools openssl acl psmisc mokutil v4l-utils \
+			libcamera libcamera-tools pipewire-libcamera gst-plugin-libcamera ;;
+	debian)
+		apt-get install -y build-essential curl msitools osslsigncode openssl acl psmisc v4l-utils mokutil \
+			libcamera-ipa libcamera-tools libspa-0.2-libcamera gstreamer1.0-libcamera ;;
+	fedora)
+		dnf install -y gcc make curl msitools osslsigncode openssl acl psmisc v4l-utils mokutil \
+			libcamera libcamera-ipa libcamera-tools pipewire-plugin-libcamera ;;
+	*)
+		note "unknown distribution: install msitools, osslsigncode, acl, libcamera and the PipeWire libcamera plugin yourself" ;;
+	esac
+}
+
+MODDIR_REL=updates/sp7-camera
+
+# Remove what the first version of this package installed through DKMS.
+remove_dkms() {
+	local v
+	for v in $(installed_versions); do
+		dkms remove -m "$PKG" -v "$v" --all || true
+		rm -rf "/usr/src/$PKG-$v"
+	done
+}
+
+ask_passphrase() {
+	local again=""
+	[ -t 0 ] || die "a passphrase is needed; run this in a terminal"
+	if [ -s "$KEY" ]; then
+		read -rsp "Passphrase of the module signing key: " KBUILD_SIGN_PIN; echo
+		export KBUILD_SIGN_PIN
+		openssl pkey -in "$KEY" -passin env:KBUILD_SIGN_PIN -noout 2>/dev/null ||
+			die "wrong passphrase"
+		return
+	fi
+	say "Choose a passphrase for the module signing key (12 characters or more)."
+	say "You will need it after every kernel update. Without it, the key is useless to a thief."
+	read -rsp "Passphrase: " KBUILD_SIGN_PIN; echo
+	read -rsp "Again: " again; echo
+	[ "$KBUILD_SIGN_PIN" = "$again" ] || die "the two do not match"
+	[ "${#KBUILD_SIGN_PIN}" -ge 12 ] || die "too short"
+	export KBUILD_SIGN_PIN
+	make_key
+}
+
+# The key never touches the disk unencrypted, and its certificate is limited
+# to kernel modules, so it cannot be used to sign a boot loader.
+make_key() {
+	install -d -m 700 "$ETC/new"
+	( umask 077
+	  openssl req -new -x509 -newkey rsa:3072 -sha256 -days 3650 \
+		-passout env:KBUILD_SIGN_PIN -subj "/CN=sp7-camera modules $(hostname)/" \
+		-addext "basicConstraints=critical,CA:FALSE" \
+		-addext "keyUsage=digitalSignature" \
+		-addext "extendedKeyUsage=1.3.6.1.4.1.2312.16.1.2" \
+		-keyout "$ETC/new/key.pem" -outform DER -out "$ETC/new/cert.der" 2>/dev/null )
+	mv "$ETC/new/key.pem" "$KEY"
+	mv "$ETC/new/cert.der" "$CRT"
+	rmdir "$ETC/new"
+	chmod 600 "$KEY"
+	chmod 644 "$CRT"
+}
+
+# Build in a private directory, check, sign, and only then replace anything.
+build_modules() {
+	local work dest stage ko m f sign=/lib/modules/$KVER/build/scripts/sign-file
+	dest=/lib/modules/$KVER/$MODDIR_REL
+	work=$(mktemp -d /var/tmp/sp7build.XXXXXX)
+	stage=$work/out
+	mkdir "$stage"
+	cp -r "$HERE/driver" "$work/driver"
+	chown -R root:root "$work"
+	if ! make -C "$work/driver" -j"$(nproc)" KERNEL_VERSION="$KVER" \
+		KDIR="/lib/modules/$KVER/build" modules > "$work/make.log" 2>&1; then
+		tail -n 15 "$work/make.log" >&2
+		die "build failed; full log: $work/make.log"
+	fi
+	# The driver's Makefile downgrades missing symbols to warnings. Here they
+	# are errors, instead of finding out at boot.
+	if grep -q 'undefined!' "$work/make.log"; then
+		grep 'undefined!' "$work/make.log" >&2
+		die "this kernel lacks symbols the driver needs; nothing was installed"
+	fi
+	while IFS= read -r ko; do
+		strip --strip-debug -o "$stage/$(basename "$ko")" "$ko"
+	done < <(find "$work/driver" -name '*.ko')
+
+	if [ -n "${KBUILD_SIGN_PIN:-}" ]; then
+		[ -x "$sign" ] || die "$sign is missing; cannot sign for Secure Boot"
+		for ko in "$stage"/*.ko; do
+			"$sign" sha256 "$KEY" "$CRT" "$ko" || die "signing $(basename "$ko") failed"
+		done
+	fi
+	for m in $MODULES; do
+		f=$(find "$stage" -name "$m.ko" -o -name "$(tr _ - <<<"$m").ko")
+		[ -n "$f" ] || die "$m was not built"
+		if [ -n "${KBUILD_SIGN_PIN:-}" ] && [ -z "$(modinfo -F signer "$f")" ]; then
+			die "$m is not signed"
+		fi
+	done
+
+	remove_dkms
+	rm -rf "$dest"
+	install -d -m 755 "$dest"
+	install -m 644 "$stage"/*.ko "$dest/"
+	depmod "$KVER"
+	rm -rf "$work"
+	for m in $MODULES; do
+		f=$(modinfo -k "$KVER" -n "$m" 2>/dev/null || true)
+		case "$f" in
+		*/"$MODDIR_REL"/*) ok "$m" ;;
+		*) die "$m resolves to '${f:-nothing}', not to our build" ;;
+		esac
+	done
+}
+
+enrol_key() {
+	secure_boot_on || return 0
+	if mokutil --test-key "$CRT" 2>/dev/null | grep -q 'already enrolled'; then
+		ok "signing key already enrolled"
+	else
+		say "Choose a ONE-TIME password. At the next boot pick Enroll MOK > Continue > Yes and type it."
+		mokutil --import "$CRT"
+	fi
+}
+
+# Every installed kernel that this driver can be built for.
+kernels() {
+	local d k major
+	for d in /lib/modules/*/; do
+		k=$(basename "$d")
+		[ -d "$d/kernel" ] || continue
+		major=${k%%.*}
+		case "$major" in ''|*[!0-9]*) continue ;; esac
+		if [ "$major" -lt 7 ]; then
+			note "$k: skipped, the driver needs a 7.x kernel" >&2
+		elif [ ! -f "$d/build/Makefile" ]; then
+			note "$k: skipped, its headers package is not installed" >&2
+		else
+			echo "$k"
+		fi
+	done
+}
+
+# Drivers are tied to the exact kernel they were built for, so build one for
+# each. A kernel that fails does not stop the others.
+cmd_rebuild() {
+	need_root
+	local k failed="" list
+	install -d -m 755 "$ETC"
+	list=$(kernels)
+	[ -n "$list" ] || die "no kernel to build for; install the headers package of your kernel"
+	if secure_boot_on; then ask_passphrase; fi
+	for k in $list; do
+		say "-- $k"
+		KVER=$k bash "$HERE/sp7cam" build-one || failed="$failed $k"
+	done
+	unset KBUILD_SIGN_PIN
+	if [ -n "$failed" ]; then
+		say "NOT built for:$failed. The cameras stay off on those kernels."
+		case " $failed " in *" $(uname -r) "*) die "the running kernel is one of them" ;; esac
+	fi
+	say "Done. The new driver is used from the next boot."
+}
+
+# Called by the pacman hook after a kernel update. Never fails the update.
+cmd_auto() {
+	need_root
+	local d
+	for d in /lib/modules/*/"$MODDIR_REL"; do	# left over from removed kernels
+		[ -d "$d" ] || continue
+		[ -d "${d%/"$MODDIR_REL"}/kernel" ] || rm -rf "$d"
+	done
+	if secure_boot_on; then
+		say "Surface cameras: run 'sudo sp7cam rebuild' (the signing key needs your passphrase)"
+	else
+		( cmd_rebuild ) || say "Surface cameras: rebuild failed; run 'sudo sp7cam rebuild' to see why"
+	fi
+}
+
+# Called at boot when the running kernel has no driver yet. This is the safety
+# net for every distribution and for kernels installed without the pacman hook.
+cmd_build_running() {
+	need_root
+	KVER=$(uname -r)
+	[ "${KVER%%.*}" -ge 7 ] || die "kernel $KVER: the driver needs 7.x"
+	[ -f "/lib/modules/$KVER/build/Makefile" ] ||
+		die "no headers for $KVER; run prepare.sh, or install its headers package and reboot"
+	if secure_boot_on; then die "Secure Boot is on; run: sudo sp7cam rebuild"; fi
+	build_modules
+}
+
+# A copy that only root can change. The hook runs as root on every kernel
+# update, so it must never run a script out of somebody's Downloads folder.
+install_self() {
+	[ "$HERE" != "$LIB" ] || return 0
+	rm -rf "$LIB.new"
+	install -d -m 755 "$LIB.new"
+	cp -r "$HERE"/{sp7cam,prepare.sh,README.md,SECURITY.md,CHANGELOG.md,VERSION,LICENSE,driver,boot,certs,patches,tests,docs} "$LIB.new/"
+	chown -R root:root "$LIB.new"
+	chmod -R u=rwX,go=rX "$LIB.new"
+	chmod 755 "$LIB.new/sp7cam"
+	rm -rf "$LIB"
+	mv "$LIB.new" "$LIB"
+	ln -sfn "$LIB/sp7cam" /usr/local/sbin/sp7cam
+}
+
+# Unpack in a directory only root can touch, not in the user's cache.
+fetch_firmware() {
+	local work
+	if [ -s "$FW" ] && [ -s "$PIN" ]; then
+		sha256sum --status -c "$PIN" ||
+			die "$FW differs from the verified copy. Delete it and run install again"
+		ok "firmware already verified"
+		return 0
+	fi
+	# Without a pin, an existing file was never verified: fetch it again.
+	work=$(mktemp -d /var/tmp/sp7fw.XXXXXX)
+	if ! VERIFY_CMD="$HERE/boot/verify-microsoft" bash "$HERE/driver/scripts/fetch-firmware.sh" \
+		--workdir "$work/fw" --dest "$work/ipu4p_cpd.bin"; then
+		rm -rf "$work"
+		die "no verified firmware; nothing was installed"
+	fi
+	install -o root -g root -m 644 "$work/ipu4p_cpd.bin" "$FW"
+	rm -rf "$work"
+	cmd_pin
+}
+
+cmd_pin() {
+	need_root
+	[ -s "$FW" ] || die "$FW is missing"
+	sha256sum "$FW" > "$PIN"
+	chmod 644 "$PIN"
+	say "pinned: $(cat "$PIN")"
+}
+
+cmd_isolation() {
+	need_root
+	case "${1:-}" in
+	strict)
+		rm -f "$CONF"
+		say "Isolation is on from the next boot." ;;
+	off)
+		say "ISOLATION=off" > "$CONF"
+		say "WARNING: from the next boot, camera firmware can read and write all memory."
+		say "Use this only to find out whether isolation causes a problem. Undo: sudo ./sp7cam isolation strict" ;;
+	*) die "usage: sp7cam isolation strict | off" ;;
+	esac
+}
+
+# With the service disabled, none of this driver's core code is loaded.
+cmd_on()  { need_root; systemctl enable sp7-camera.service;  say "Cameras on from the next boot."; }
+cmd_off() { need_root; systemctl disable sp7-camera.service; say "Cameras off from the next boot."; }
+
+cmd_install() {
+	need_root
+	# Before anything is touched. Missing tools are only notes here, unless
+	# the package manager cannot supply them.
+	say "== 1/5 check";    cmd_check || die "stopped; nothing was changed"
+	say "== 2/5 packages"; install_packages
+	install -d -m 755 "$ETC"
+	say "== 3/5 firmware (about 680 MB from Microsoft, signature checked, one file kept)"
+	fetch_firmware
+	say "== 4/5 build, for every installed 7.x kernel"
+	install_self
+	cmd_rebuild
+	say "== 5/5 boot and desktop files"
+	install -Dm644 "$HERE/boot/sp7-camera.modprobe.conf" /etc/modprobe.d/sp7-camera.conf
+	install -Dm755 "$HERE/boot/sp7-camera-load"   /usr/local/sbin/sp7-camera-load
+	install -Dm755 "$HERE/boot/sp7-camera-access" /usr/local/sbin/sp7-camera-access
+	install -Dm644 "$HERE/boot/72-sp7-camera.rules" /etc/udev/rules.d/72-sp7-camera.rules
+	udevadm control --reload || true
+	if [ "$(distro)" = arch ]; then
+		install -Dm644 "$HERE/boot/90-sp7-camera.hook" /etc/pacman.d/hooks/90-sp7-camera.hook
+	fi
+	install -Dm644 "$HERE/boot/sp7-camera.service" /etc/systemd/system/sp7-camera.service
+	install -Dm644 "$HERE/boot/sp7-camera-build.service" /etc/systemd/system/sp7-camera-build.service
+	install -Dm644 "$HERE/boot/51-sp7-camera.conf" /etc/wireplumber/wireplumber.conf.d/51-sp7-camera.conf
+	rm -f /etc/systemd/user/wireplumber.service.d/sp7-camera.conf /etc/sp7-camera.sha256 /etc/sp7-camera.conf
+	systemctl daemon-reload
+	systemctl enable sp7-camera.service sp7-camera-build.service
+	if command -v update-initramfs >/dev/null; then update-initramfs -u -k "$KVER"; fi
+	enrol_key
+	say ""
+	say "Installed. Reboot, then run: sudo sp7cam status"
+}
+
+# What the devices really allow, not what they are supposed to.
+real_access() {
+	local d n open=0 all=0 who=""
+	for d in /sys/class/video4linux/* /sys/bus/media/devices/*; do
+		case "$(readlink -f "$d")" in */0000:00:05.0/*) ;; *) continue ;; esac
+		n=/dev/${d##*/}
+		[ -c "$n" ] || continue
+		all=$((all + 1))
+		[ "$(stat -c '%u %a' "$n")" = "0 600" ] || open=$((open + 1))
+	done
+	[ -s /run/sp7-camera.unlocked ] && who=" for $(cat /run/sp7-camera.unlocked)"
+	if [ "$all" -eq 0 ]; then echo "no camera devices"
+	elif [ "$open" -eq 0 ]; then echo "locked (checked $all devices)"
+	elif [ -n "$who" ]; then echo "UNLOCKED$who"
+	else echo "OPEN although nobody unlocked it ($open of $all devices). Run: sudo sp7cam lock"
+	fi
+}
+
+cmd_status() {
+	say "Service:  $(systemctl is-active sp7-camera.service 2>/dev/null || true)"
+	say "Driver:   $(modinfo -n intel_ipu4 2>/dev/null || echo 'NOT BUILT for this kernel; run: sudo sp7cam rebuild')"
+	say "Signed:   $(modinfo -F signer intel_ipu4 2>/dev/null | grep . || echo no)"
+	say "Access:   $(real_access)"
+	say "Firmware: $([ -s $FW ] && echo present || echo MISSING)"
+	local type faults
+	type=$(cat "$IPU_DEV/iommu_group/type" 2>/dev/null || echo none)
+	case "$type" in
+	DMA)        say "Isolation: ON (strict)" ;;
+	DMA-FQ)     say "Isolation: lazy only ($type)" ;;
+	*)          say "Isolation: OFF ($type): camera firmware can reach all memory" ;;
+	esac
+	if [ -s "$PIN" ] && sha256sum --status -c "$PIN" 2>/dev/null; then say "Pin:      firmware matches"
+	else say "Pin:      MISSING OR DIFFERENT"; fi
+	faults=$(journalctl -k -b --no-pager 2>/dev/null | grep -cE 'DMAR.*00:05\.0' || true)
+	say "Blocked:  $faults IOMMU fault line(s) from the camera processor (0 is normal)"
+	say "Media:    $(ls /dev/media0 2>/dev/null || echo 'no /dev/media0')"
+	if command -v cam >/dev/null; then cam -l 2>/dev/null || true; fi
+	say "In use:   $(in_use)"
+	say "Recent driver messages:"
+	journalctl -k -b --no-pager 2>/dev/null | grep -iE 'ipu4|intel-ipu|secure mode|ov5693|ov8865|DMAR.*00:05' | grep -vE 'snapshot|set_stream' | tail -n 15 || true
+}
+
+# Save one real picture per camera, through the same path that apps use.
+cmd_test() {
+	command -v cam >/dev/null || die "'cam' is missing (package libcamera-tools)"
+	local out n i
+	out=$(mktemp -d "$HOME/sp7cam-test.XXXXXX")
+	n=$(cam -l 2>/dev/null | grep -cE '^[0-9]+:' || true)
+	[ "$n" -gt 0 ] || die "libcamera sees no cameras. Locked? Try: sudo sp7cam unlock"
+	for i in $(seq 1 "$n"); do
+		say "camera $i: 30 frames"
+		if timeout 60 cam -c "$i" --stream role=viewfinder,width=1280,height=720 \
+			--capture=30 --file="$out/cam$i-#.ppm" >"$out/cam$i.log" 2>&1; then
+			find "$out" -name "cam$i-*.ppm" | sort | head -n -1 | xargs -r rm -f
+			ok "camera $i"
+		else
+			say "  FAIL  camera $i; see $out/cam$i.log"
+		fi
+	done
+	say "Pictures: $out (open them and look)"
+}
+
+# Names every program that holds a camera device. Needs root to see them all.
+in_use() {
+	local list out
+	[ "$(id -u)" -eq 0 ] || { echo "run 'sudo sp7cam status' to see which programs use the camera"; return 0; }
+	mapfile -t list < <(for d in /sys/class/video4linux/* /sys/bus/media/devices/*; do
+		case "$(readlink -f "$d")" in */0000:00:05.0/*) echo "/dev/${d##*/}" ;; esac; done)
+	[ "${#list[@]}" -gt 0 ] || { echo "no camera devices"; return 0; }
+	out=$(fuser "${list[@]}" 2>/dev/null | tr -s ' ' '\n' | grep -E '^[0-9]+$' | sort -un |
+		while read -r p; do echo "$(ps -o comm= -p "$p") (pid $p)"; done | paste -sd, - || true)
+	echo "${out:-nothing}"
+}
+
+cmd_unlock() { need_root; /usr/local/sbin/sp7-camera-access unlock "${SUDO_USER:?run this with sudo from your own account}" "${1:-60}"; }
+cmd_lock()   { need_root; /usr/local/sbin/sp7-camera-access lock; }
+
+cmd_uninstall() {
+	need_root
+	local d
+	systemctl disable sp7-camera.service sp7-camera-build.service 2>/dev/null || true
+	rm -f /etc/systemd/system/sp7-camera-build.service
+	rm -f /etc/pacman.d/hooks/90-sp7-camera.hook /usr/local/sbin/sp7cam
+	rm -f "$PIN" "$CONF" /usr/local/sbin/sp7-camera-access /etc/udev/rules.d/72-sp7-camera.rules /etc/systemd/system/sp7-camera.service /usr/local/sbin/sp7-camera-load \
+		/etc/modprobe.d/sp7-camera.conf \
+		/etc/wireplumber/wireplumber.conf.d/51-sp7-camera.conf
+	systemctl daemon-reload
+	remove_dkms
+	for d in /lib/modules/*/"$MODDIR_REL"; do
+		[ -d "$d" ] || continue
+		rm -rf "$d"
+		depmod "$(basename "${d%/"$MODDIR_REL"}")"
+	done
+	if command -v update-initramfs >/dev/null; then update-initramfs -u -k "$KVER"; fi
+	rm -rf "$LIB"
+	say "Removed. Reboot to go back to the stock drivers. $FW and the key in $ETC were left in place."
+}
+
+case "${1:-}" in
+check)     cmd_check ;;
+install)   cmd_install ;;
+status)    cmd_status ;;
+test)      cmd_test ;;
+uninstall) cmd_uninstall ;;
+on)        cmd_on ;;
+off)       cmd_off ;;
+rebuild)   cmd_rebuild ;;
+build-one) need_root; build_modules ;;
+build-running) cmd_build_running ;;
+packages)  need_root; install_packages ;;
+auto)      cmd_auto ;;
+unlock)    cmd_unlock "${2:-}" ;;
+lock)      cmd_lock ;;
+isolation) cmd_isolation "${2:-}" ;;
+*) say "usage: $0 check | install | status | unlock [minutes] | lock | test | rebuild | on | off | isolation strict|off | uninstall"; exit 2 ;;
+esac

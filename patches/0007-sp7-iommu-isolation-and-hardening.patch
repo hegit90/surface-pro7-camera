@@ -1,0 +1,634 @@
+diff --git a/scripts/fetch-firmware.sh b/scripts/fetch-firmware.sh
+index b6194e6..ec2fb75 100755
+--- a/scripts/fetch-firmware.sh
++++ b/scripts/fetch-firmware.sh
+@@ -187,7 +187,7 @@ extract="$work/extract"
+ 
+ printf 'work directory : %s (%s MiB free)\n' "$work" "$mb"
+ printf 'Downloading Microsoft Surface Pro 7 driver package (~678 MB)...\n'
+-curl -fL --retry 3 "$MSI_URL" -o "$msi"
++curl -fL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 "$MSI_URL" -o "$msi"
+ 
+ printf 'Extracting...\n'
+ rm -rf "$extract"
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu-bus.c b/src/intel-ipu4/drivers/media/pci/intel/ipu-bus.c
+index 7680631..cb9d5bf 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu-bus.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu-bus.c
+@@ -192,7 +192,7 @@ static struct ipu_dma_mapping *alloc_dma_mapping(struct device *dev)
+ 	if (!dmap)
+ 		return NULL;
+ 
+-	dmap->mmu_info = ipu_mmu_alloc();
++	dmap->mmu_info = ipu_mmu_alloc(&to_ipu_bus_device(dev)->isp->pdev->dev);
+ 	if (!dmap->mmu_info) {
+ 		kfree(dmap);
+ 		return NULL;
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu-dma.c b/src/intel-ipu4/drivers/media/pci/intel/ipu-dma.c
+index fc667cc..9b5b9a2 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu-dma.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu-dma.c
+@@ -166,10 +166,21 @@ static void ipu_dma_sync_single_for_cpu(struct device *dev,
+ {
+ 	struct device *aiommu = to_ipu_bus_device(dev)->iommu;
+ 	struct ipu_mmu *mmu = dev_get_drvdata(aiommu);
+-	unsigned long pa = ipu_mmu_iova_to_phys(mmu->dmap->mmu_info,
+-						dma_handle);
+ 
+-	clflush_cache_range(phys_to_virt(pa), size);
++	/* The pages behind a buffer need not be contiguous. */
++	while (size) {
++		size_t offset = offset_in_page(dma_handle);
++		size_t len = min_t(size_t, size, PAGE_SIZE - offset);
++		phys_addr_t pa = ipu_mmu_iova_to_phys(mmu->dmap->mmu_info,
++						      dma_handle);
++
++		if (WARN_ON_ONCE(!pa))
++			return;
++		clflush_cache_range(phys_to_virt(PAGE_ALIGN_DOWN(pa) + offset),
++				    len);
++		dma_handle += len;
++		size -= len;
++	}
+ }
+ 
+ static void ipu_dma_sync_sg_for_cpu(struct device *dev,
+@@ -303,13 +314,14 @@ static void ipu_dma_free(struct device *dev, size_t size, void *vaddr,
+ 	ipu_mmu_unmap(mmu->dmap->mmu_info, iova->pfn_lo << PAGE_SHIFT,
+ 		    (iova->pfn_hi - iova->pfn_lo + 1) << PAGE_SHIFT);
+ 
++	/* The IPU must forget the translations before the pages are reused. */
++	mmu->tlb_invalidate(mmu);
++
+ 	__dma_free_buffer(dev, pages, size, attrs);
+ 
+ 	__free_iova(&mmu->dmap->iovad, iova);
+ 
+ 	kfree(info);
+-
+-	mmu->tlb_invalidate(mmu);
+ }
+ 
+ static int ipu_dma_mmap(struct device *dev, struct vm_area_struct *vma,
+@@ -435,6 +447,11 @@ static int ipu_dma_map_sg(struct device *dev, struct scatterlist *sglist,
+ 	return nents;
+ 
+ out_fail:
++	if (!i) {
++		/* Nothing is mapped yet, but the address range is reserved. */
++		__free_iova(&mmu->dmap->iovad, iova);
++		return 0;
++	}
+ 	ipu_dma_unmap_sg(dev, sglist, i, dir, attrs);
+ 
+ 	return 0;
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-queue.c b/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-queue.c
+index f006d42..a1a0fae 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-queue.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-queue.c
+@@ -1968,7 +1968,11 @@ int ipu_isys_queue_init(struct ipu_isys_queue *aq)
+ 	int rval;
+ 
+ 	if (!aq->vbq.io_modes)
+-		aq->vbq.io_modes = VB2_USERPTR | VB2_MMAP | VB2_DMABUF;
++		/*
++		 * No VB2_USERPTR: ipu_dma_map_sg() ignores the offset into the
++		 * first page, so an unaligned user buffer would be mapped short.
++		 */
++		aq->vbq.io_modes = VB2_MMAP | VB2_DMABUF;
+ 	aq->vbq.drv_priv = aq;
+ //	aq->vbq.allow_requests = true;
+ 	aq->vbq.ops = &ipu_isys_queue_ops;
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu-mmu.c b/src/intel-ipu4/drivers/media/pci/intel/ipu-mmu.c
+index ec57616..6e4667b 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu-mmu.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu-mmu.c
+@@ -4,6 +4,8 @@
+ #include <asm/cacheflush.h>
+ 
+ #include <linux/device.h>
++#include <linux/dma-mapping.h>
++#include <linux/iommu.h>
+ #include <linux/iova.h>
+ #include <linux/module.h>
+ #include <linux/pm_runtime.h>
+@@ -68,8 +70,14 @@
+ #define MMUV2_AT_REG_L1_FW_ZLW_PRIO		(0x100 + \
+ 			(IPU_MMU_MAX_TLB_L1_STREAMS * 0x20))
+ 
+-#define TBL_PHYS_ADDR(a)	((phys_addr_t)(a) << ISP_PADDR_SHIFT)
+-#define TBL_VIRT_ADDR(a)	phys_to_virt(TBL_PHYS_ADDR(a))
++/*
++ * Page table entries hold bus addresses of the parent PCI device, obtained
++ * from the DMA API, never raw physical addresses. That is what allows the
++ * system IOMMU (VT-d) to stay in translating mode for the IPU. A bus address
++ * cannot be turned back into a CPU pointer, so CPU pointers to the L2 tables
++ * are kept separately in ipu_mmu_info::l2_pts.
++ */
++#define TBL_DMA_ADDR(a)		((dma_addr_t)(a) << ISP_PADDR_SHIFT)
+ 
+ static void zlw_invalidate(struct ipu_mmu *mmu, struct ipu_mmu_hw *mmu_hw)
+ {
+@@ -173,117 +181,132 @@ static void tlb_invalidate(struct ipu_mmu *mmu)
+ 	spin_unlock_irqrestore(&mmu->ready_lock, flags);
+ }
+ 
+-#ifdef DEBUG
+-static void page_table_dump(struct ipu_mmu_info *mmu_info)
++/* Allocate a table, fill it with @fill and map it for the device to read. */
++static u32 *alloc_page_table(struct ipu_mmu_info *mmu_info, u32 fill,
++			     dma_addr_t *dma)
+ {
+-	u32 l1_idx;
+-
+-	pr_debug("begin IOMMU page table dump\n");
+-
+-	for (l1_idx = 0; l1_idx < ISP_L1PT_PTES; l1_idx++) {
+-		u32 l2_idx;
+-		u32 iova = (phys_addr_t) l1_idx << ISP_L1PT_SHIFT;
++	u32 *pt = (u32 *)__get_free_page(GFP_KERNEL | GFP_DMA32);
++	int i;
+ 
+-		if (mmu_info->pgtbl[l1_idx] == mmu_info->dummy_l2_tbl)
+-			continue;
+-		pr_debug("l1 entry %u; iovas 0x%8.8x--0x%8.8x, at %p\n",
+-			 l1_idx, iova, iova + ISP_PAGE_SIZE,
+-			 (void *)TBL_PHYS_ADDR(mmu_info->pgtbl[l1_idx]));
++	if (!pt)
++		return NULL;
+ 
+-		for (l2_idx = 0; l2_idx < ISP_L2PT_PTES; l2_idx++) {
+-			u32 *l2_pt = TBL_VIRT_ADDR(mmu_info->pgtbl[l1_idx]);
+-			u32 iova2 = iova + (l2_idx << ISP_L2PT_SHIFT);
++	for (i = 0; i < ISP_L1PT_PTES; i++)
++		pt[i] = fill;
+ 
+-			if (l2_pt[l2_idx] == mmu_info->dummy_page)
+-				continue;
++#ifdef CONFIG_X86
++	clflush_cache_range(pt, PAGE_SIZE);
++#endif /* CONFIG_X86 */
+ 
+-			pr_debug("\tl2 entry %u; iova 0x%8.8x, phys %p\n",
+-				 l2_idx, iova2,
+-				 (void *)TBL_PHYS_ADDR(l2_pt[l2_idx]));
+-		}
++	*dma = dma_map_single(mmu_info->dev, pt, PAGE_SIZE, DMA_BIDIRECTIONAL);
++	if (dma_mapping_error(mmu_info->dev, *dma)) {
++		free_page((unsigned long)pt);
++		return NULL;
+ 	}
+ 
+-	pr_debug("end IOMMU page table dump\n");
++	return pt;
+ }
+-#endif /* DEBUG */
+ 
+-static u32 *alloc_page_table(struct ipu_mmu_info *mmu_info, bool l1)
++static void free_page_table(struct ipu_mmu_info *mmu_info, u32 *pt,
++			    dma_addr_t dma)
+ {
+-	u32 *pt = (u32 *) __get_free_page(GFP_KERNEL | GFP_DMA32);
+-	int i;
++	dma_unmap_single(mmu_info->dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
++	free_page((unsigned long)pt);
++}
+ 
+-	if (!pt)
+-		return NULL;
++/* Map @page for the device once, however many IPU addresses will use it. */
++int ipu_mmu_set_shared_page(struct ipu_mmu_info *mmu_info, struct page *page)
++{
++	dma_addr_t dma;
+ 
+-	pr_debug("__get_free_page() == %p\n", pt);
++	if (mmu_info->shared_phys)
++		return mmu_info->shared_phys == page_to_phys(page) ? 0 : -EBUSY;
+ 
+-	for (i = 0; i < ISP_L1PT_PTES; i++)
+-		pt[i] = l1 ? mmu_info->dummy_l2_tbl : mmu_info->dummy_page;
++	dma = dma_map_page(mmu_info->dev, page, 0, ISP_PAGE_SIZE,
++			   DMA_BIDIRECTIONAL);
++	if (dma_mapping_error(mmu_info->dev, dma))
++		return -ENOMEM;
+ 
+-	return pt;
++	mmu_info->shared_dma = dma;
++	mmu_info->shared_phys = page_to_phys(page);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(ipu_mmu_set_shared_page);
++
++/* Give the device access to exactly this page. */
++static dma_addr_t map_leaf(struct ipu_mmu_info *mmu_info, phys_addr_t paddr)
++{
++	if (mmu_info->shared_phys && paddr == mmu_info->shared_phys)
++		return mmu_info->shared_dma;
++
++	return dma_map_page(mmu_info->dev, pfn_to_page(PHYS_PFN(paddr)), 0,
++			    ISP_PAGE_SIZE, DMA_BIDIRECTIONAL);
++}
++
++/* Take it away again. The shared page stays mapped until destroy. */
++static void unmap_leaf(struct ipu_mmu_info *mmu_info, dma_addr_t dma)
++{
++	if (mmu_info->shared_phys && dma == mmu_info->shared_dma)
++		return;
++
++	dma_unmap_page(mmu_info->dev, dma, ISP_PAGE_SIZE, DMA_BIDIRECTIONAL);
+ }
+ 
+ static int l2_map(struct ipu_mmu_info *mmu_info, unsigned long iova,
+ 		  phys_addr_t paddr, size_t size)
+ {
+ 	u32 l1_idx = iova >> ISP_L1PT_SHIFT;
+-	u32 l1_entry = mmu_info->pgtbl[l1_idx];
+-	u32 *l2_pt;
+-	u32 iova_start = iova;
+-	unsigned int l2_idx;
++	unsigned int l2_idx = (iova & ISP_L2PT_MASK) >> ISP_L2PT_SHIFT;
++	u32 *new_pt = NULL;
++	dma_addr_t new_dma = 0, dma;
+ 	unsigned long flags;
++	u32 *l2_pt;
+ 
+-	pr_debug("mapping l2 page table for l1 index %u (iova %8.8x)\n",
+-		 l1_idx, (u32) iova);
+-
+-	if (l1_entry == mmu_info->dummy_l2_tbl) {
+-		u32 *l2_virt = alloc_page_table(mmu_info, false);
+-
+-		if (!l2_virt)
++	/* Tables are never freed before destroy, so this check may race. */
++	if (!READ_ONCE(mmu_info->l2_pts[l1_idx])) {
++		new_pt = alloc_page_table(mmu_info, mmu_info->dummy_page,
++					  &new_dma);
++		if (!new_pt)
+ 			return -ENOMEM;
++	}
+ 
+-		l1_entry = virt_to_phys(l2_virt) >> ISP_PADDR_SHIFT;
+-		pr_debug("allocated page for l1_idx %u\n", l1_idx);
++	dma = map_leaf(mmu_info, paddr);
++	if (dma_mapping_error(mmu_info->dev, dma)) {
++		if (new_pt)
++			free_page_table(mmu_info, new_pt, new_dma);
++		return -ENOMEM;
++	}
+ 
+-		spin_lock_irqsave(&mmu_info->lock, flags);
+-		if (mmu_info->pgtbl[l1_idx] == mmu_info->dummy_l2_tbl) {
+-			mmu_info->pgtbl[l1_idx] = l1_entry;
++	spin_lock_irqsave(&mmu_info->lock, flags);
++	if (!mmu_info->l2_pts[l1_idx]) {
++		WRITE_ONCE(mmu_info->l2_pts[l1_idx], new_pt);
++		new_pt = NULL;
++		mmu_info->pgtbl[l1_idx] = new_dma >> ISP_PADDR_SHIFT;
+ #ifdef CONFIG_X86
+-			clflush_cache_range(&mmu_info->pgtbl[l1_idx],
+-					    sizeof(mmu_info->pgtbl[l1_idx]));
++		clflush_cache_range(&mmu_info->pgtbl[l1_idx],
++				    sizeof(mmu_info->pgtbl[l1_idx]));
+ #endif /* CONFIG_X86 */
+-		} else {
+-			spin_unlock_irqrestore(&mmu_info->lock, flags);
+-			free_page((unsigned long)TBL_VIRT_ADDR(l1_entry));
+-			spin_lock_irqsave(&mmu_info->lock, flags);
+-		}
+-	} else {
+-		spin_lock_irqsave(&mmu_info->lock, flags);
+ 	}
+ 
+-	l2_pt = TBL_VIRT_ADDR(mmu_info->pgtbl[l1_idx]);
+-
+-	pr_debug("l2_pt at %p\n", l2_pt);
+-
+-	paddr = ALIGN(paddr, ISP_PAGE_SIZE);
+-
+-	l2_idx = (iova_start & ISP_L2PT_MASK) >> ISP_L2PT_SHIFT;
+-
+-	pr_debug("l2_idx %u, phys 0x%8.8x\n", l2_idx, l2_pt[l2_idx]);
++	l2_pt = mmu_info->l2_pts[l1_idx];
+ 	if (l2_pt[l2_idx] != mmu_info->dummy_page) {
+ 		spin_unlock_irqrestore(&mmu_info->lock, flags);
++		unmap_leaf(mmu_info, dma);
++		if (new_pt)
++			free_page_table(mmu_info, new_pt, new_dma);
+ 		return -EBUSY;
+ 	}
+ 
+-	l2_pt[l2_idx] = paddr >> ISP_PADDR_SHIFT;
+-
+-	spin_unlock_irqrestore(&mmu_info->lock, flags);
+-
++	l2_pt[l2_idx] = dma >> ISP_PADDR_SHIFT;
+ #ifdef CONFIG_X86
+ 	clflush_cache_range(&l2_pt[l2_idx], sizeof(l2_pt[l2_idx]));
+ #endif /* CONFIG_X86 */
++	spin_unlock_irqrestore(&mmu_info->lock, flags);
+ 
+-	pr_debug("l2 index %u mapped as 0x%8.8x\n", l2_idx, l2_pt[l2_idx]);
++	/* Somebody else installed a table for this slot first. */
++	if (new_pt)
++		free_page_table(mmu_info, new_pt, new_dma);
+ 
+ 	return 0;
+ }
+@@ -305,32 +328,30 @@ static size_t l2_unmap(struct ipu_mmu_info *mmu_info, unsigned long iova,
+ 		       phys_addr_t dummy, size_t size)
+ {
+ 	u32 l1_idx = iova >> ISP_L1PT_SHIFT;
+-	u32 *l2_pt = TBL_VIRT_ADDR(mmu_info->pgtbl[l1_idx]);
++	u32 *l2_pt = mmu_info->l2_pts[l1_idx];
+ 	u32 iova_start = iova;
+ 	unsigned int l2_idx;
+ 	size_t unmapped = 0;
+ 
+-	pr_debug("unmapping l2 page table for l1 index %u (iova 0x%8.8lx)\n",
+-		 l1_idx, iova);
+-
+-	if (mmu_info->pgtbl[l1_idx] == mmu_info->dummy_l2_tbl)
+-		return -EINVAL;
+-
+-	pr_debug("l2_pt at %p\n", l2_pt);
++	if (!l2_pt)
++		return 0;
+ 
+ 	for (l2_idx = (iova_start & ISP_L2PT_MASK) >> ISP_L2PT_SHIFT;
+ 	     (iova_start & ISP_L1PT_MASK) + (l2_idx << ISP_PAGE_SHIFT)
+ 	     < iova_start + size && l2_idx < ISP_L2PT_PTES; l2_idx++) {
+ 		unsigned long flags;
++		u32 entry;
+ 
+-		pr_debug("l2 index %u unmapped, was 0x%10.10llx\n",
+-			 l2_idx, TBL_PHYS_ADDR(l2_pt[l2_idx]));
+ 		spin_lock_irqsave(&mmu_info->lock, flags);
++		entry = l2_pt[l2_idx];
+ 		l2_pt[l2_idx] = mmu_info->dummy_page;
+-		spin_unlock_irqrestore(&mmu_info->lock, flags);
+ #ifdef CONFIG_X86
+ 		clflush_cache_range(&l2_pt[l2_idx], sizeof(l2_pt[l2_idx]));
+ #endif /* CONFIG_X86 */
++		spin_unlock_irqrestore(&mmu_info->lock, flags);
++
++		if (entry != mmu_info->dummy_page)
++			unmap_leaf(mmu_info, TBL_DMA_ADDR(entry));
+ 		unmapped++;
+ 	}
+ 
+@@ -352,6 +373,10 @@ static int allocate_trash_buffer(struct ipu_bus_device *adev)
+ 	unsigned int i;
+ 	int ret;
+ 
++	ret = ipu_mmu_set_shared_page(mmu->dmap->mmu_info, mmu->trash_page);
++	if (ret)
++		return ret;
++
+ 	/* Allocate 8MB in iova range */
+ 	iova = alloc_iova(&mmu->dmap->iovad, n_pages,
+ 			  dma_get_mask(mmu->dev) >> PAGE_SHIFT, 0);
+@@ -421,8 +446,7 @@ static int ipu_mmu_hw_init(struct device *dev)
+ 		u16 block_addr;
+ 
+ 		/* Write page table address per MMU */
+-		writel((phys_addr_t) virt_to_phys(mmu_info->pgtbl)
+-			   >> ISP_PADDR_SHIFT,
++		writel(mmu_info->pgtbl_dma >> ISP_PADDR_SHIFT,
+ 			   mmu->mmu_hw[i].base + REG_L1_PHYS);
+ 
+ 		/* Set info bits per MMU */
+@@ -529,10 +553,21 @@ static void set_mapping(struct ipu_mmu *mmu, struct ipu_dma_mapping *dmap)
+ phys_addr_t ipu_mmu_iova_to_phys(struct ipu_mmu_info *mmu_info,
+ 					dma_addr_t iova)
+ {
+-	u32 *l2_pt = TBL_VIRT_ADDR(mmu_info->pgtbl[iova >> ISP_L1PT_SHIFT]);
++	u32 *l2_pt = mmu_info->l2_pts[iova >> ISP_L1PT_SHIFT];
++	struct iommu_domain *domain = iommu_get_domain_for_dev(mmu_info->dev);
++	dma_addr_t dma;
++	u32 entry;
++
++	if (!l2_pt)
++		return 0;
+ 
+-	return (phys_addr_t) l2_pt[(iova & ISP_L2PT_MASK) >> ISP_L2PT_SHIFT]
+-	    << ISP_PAGE_SHIFT;
++	entry = l2_pt[(iova & ISP_L2PT_MASK) >> ISP_L2PT_SHIFT];
++	if (entry == mmu_info->dummy_page)
++		return 0;
++
++	dma = TBL_DMA_ADDR(entry);
++
++	return domain ? iommu_iova_to_phys(domain, dma) : dma;
+ }
+ EXPORT_SYMBOL(ipu_mmu_iova_to_phys);
+ 
+@@ -670,49 +705,49 @@ int ipu_mmu_map(struct ipu_mmu_info *mmu_info, unsigned long iova,
+ }
+ EXPORT_SYMBOL(ipu_mmu_map);
+ 
+-struct ipu_mmu_info *ipu_mmu_alloc(void)
++/* @dev: the PCI device that issues the bus transactions */
++struct ipu_mmu_info *ipu_mmu_alloc(struct device *dev)
+ {
+ 	struct ipu_mmu_info *mmu_info;
+-	void *ptr;
+ 
+ 	mmu_info = kzalloc(sizeof(*mmu_info), GFP_KERNEL);
+ 	if (!mmu_info)
+ 		return NULL;
+ 
++	mmu_info->dev = dev;
+ 	mmu_info->aperture_start = 0;
+ 	mmu_info->aperture_end = DMA_BIT_MASK(IPU_MMU_ADDRESS_BITS);
+ 	mmu_info->pgsize_bitmap = SZ_4K;
+-
+-	ptr = (void *)__get_free_page(GFP_KERNEL | GFP_DMA32);
+-	if (!ptr)
+-		goto err_mem;
+-
+-	mmu_info->dummy_page = virt_to_phys(ptr) >> ISP_PAGE_SHIFT;
+-
+-	ptr = alloc_page_table(mmu_info, false);
+-	if (!ptr)
+-		goto err;
+-
+-	mmu_info->dummy_l2_tbl = virt_to_phys(ptr) >> ISP_PAGE_SHIFT;
+-
+-	/*
+-	 * We always map the L1 page table (a single page as well as
+-	 * the L2 page tables).
+-	 */
+-	mmu_info->pgtbl = alloc_page_table(mmu_info, true);
+-	if (!mmu_info->pgtbl)
+-		goto err;
+-
+ 	spin_lock_init(&mmu_info->lock);
+ 
+-	pr_debug("domain initialised\n");
++	/* Unmapped IPU addresses all lead to this one zeroed page. */
++	mmu_info->dummy_page_virt = alloc_page_table(mmu_info, 0,
++						     &mmu_info->dummy_page_dma);
++	if (!mmu_info->dummy_page_virt)
++		goto err_free;
++	mmu_info->dummy_page = mmu_info->dummy_page_dma >> ISP_PADDR_SHIFT;
++
++	mmu_info->dummy_l2_virt = alloc_page_table(mmu_info,
++						   mmu_info->dummy_page,
++						   &mmu_info->dummy_l2_dma);
++	if (!mmu_info->dummy_l2_virt)
++		goto err_dummy_page;
++	mmu_info->dummy_l2_tbl = mmu_info->dummy_l2_dma >> ISP_PADDR_SHIFT;
++
++	mmu_info->pgtbl = alloc_page_table(mmu_info, mmu_info->dummy_l2_tbl,
++					   &mmu_info->pgtbl_dma);
++	if (!mmu_info->pgtbl)
++		goto err_dummy_l2;
+ 
+ 	return mmu_info;
+ 
+-err:
+-	free_page((unsigned long)TBL_VIRT_ADDR(mmu_info->dummy_page));
+-	free_page((unsigned long)TBL_VIRT_ADDR(mmu_info->dummy_l2_tbl));
+-err_mem:
++err_dummy_l2:
++	free_page_table(mmu_info, mmu_info->dummy_l2_virt,
++			mmu_info->dummy_l2_dma);
++err_dummy_page:
++	free_page_table(mmu_info, mmu_info->dummy_page_virt,
++			mmu_info->dummy_page_dma);
++err_free:
+ 	kfree(mmu_info);
+ 
+ 	return NULL;
+@@ -740,13 +775,19 @@ void ipu_mmu_destroy(struct ipu_mmu_info *mmu_info)
+ 	}
+ 
+ 	for (l1_idx = 0; l1_idx < ISP_L1PT_PTES; l1_idx++)
+-		if (mmu_info->pgtbl[l1_idx] != mmu_info->dummy_l2_tbl)
+-			free_page((unsigned long)
+-				  TBL_VIRT_ADDR(mmu_info->pgtbl[l1_idx]));
+-
+-	free_page((unsigned long)TBL_VIRT_ADDR(mmu_info->dummy_page));
+-	free_page((unsigned long)TBL_VIRT_ADDR(mmu_info->dummy_l2_tbl));
+-	free_page((unsigned long)mmu_info->pgtbl);
++		if (mmu_info->l2_pts[l1_idx])
++			free_page_table(mmu_info, mmu_info->l2_pts[l1_idx],
++					TBL_DMA_ADDR(mmu_info->pgtbl[l1_idx]));
++
++	if (mmu_info->shared_phys)
++		dma_unmap_page(mmu_info->dev, mmu_info->shared_dma,
++			       ISP_PAGE_SIZE, DMA_BIDIRECTIONAL);
++
++	free_page_table(mmu_info, mmu_info->pgtbl, mmu_info->pgtbl_dma);
++	free_page_table(mmu_info, mmu_info->dummy_l2_virt,
++			mmu_info->dummy_l2_dma);
++	free_page_table(mmu_info, mmu_info->dummy_page_virt,
++			mmu_info->dummy_page_dma);
+ 	kfree(mmu_info);
+ }
+ EXPORT_SYMBOL(ipu_mmu_destroy);
+@@ -783,7 +824,7 @@ static int ipu_mmu_probe(struct ipu_bus_device *adev)
+ 	 * TODO! Could be further optimized by allocating only one page per ipu
+ 	 * instance instead of per mmu
+ 	 */
+-	mmu->trash_page = alloc_page(GFP_KERNEL);
++	mmu->trash_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+ 	if (!mmu->trash_page) {
+ 		dev_err(&adev->dev, "insufficient memory for trash buffer\n");
+ 		return -ENOMEM;
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu-mmu.h b/src/intel-ipu4/drivers/media/pci/intel/ipu-mmu.h
+index 4a63691..05f521f 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu-mmu.h
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu-mmu.h
+@@ -19,7 +19,18 @@ extern struct ipu_bus_driver ipu_mmu_driver;
+  * @pgtbl: virtual address of the l1 page table (one page)
+  */
+ struct ipu_mmu_info {
+-	u32 __iomem *pgtbl;
++	struct device *dev;	/* PCI device all tables and pages are mapped for */
++	u32 *pgtbl;
++	dma_addr_t pgtbl_dma;
++	u32 *l2_pts[1024];	/* CPU pointers to the L2 tables, NULL if none */
++	u32 *dummy_l2_virt;
++	dma_addr_t dummy_l2_dma;
++	u32 *dummy_page_virt;
++	dma_addr_t dummy_page_dma;
++
++	/* One page that fills a whole range (trash buffer), mapped just once */
++	phys_addr_t shared_phys;
++	dma_addr_t shared_dma;
+ 	dma_addr_t aperture_start;
+ 	dma_addr_t aperture_end;
+ 	unsigned long pgsize_bitmap;
+@@ -63,7 +74,8 @@ struct ipu_mmu {
+ 			     struct ipu_dma_mapping *dmap);
+ };
+ 
+-struct ipu_mmu_info *ipu_mmu_alloc(void);
++struct ipu_mmu_info *ipu_mmu_alloc(struct device *dev);
++int ipu_mmu_set_shared_page(struct ipu_mmu_info *mmu_info, struct page *page);
+ void ipu_mmu_destroy(struct ipu_mmu_info *mmu_info);
+ int ipu_mmu_map(struct ipu_mmu_info *mmu_info, unsigned long iova,
+ 	      phys_addr_t paddr, size_t size);
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu-psys.c b/src/intel-ipu4/drivers/media/pci/intel/ipu-psys.c
+index 57cb316..9fc9d06 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu-psys.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu-psys.c
+@@ -1203,6 +1203,15 @@ static void run_fw_init_work(struct work_struct *work)
+ 	}
+ }
+ 
++/*
++ * The PSYS character device lets user space hand command buffers to the
++ * firmware. libcamera and PipeWire do not use it, so it is not created unless
++ * asked for. The PSYS driver itself is still needed to boot the firmware.
++ */
++static bool psys_user_api;
++module_param(psys_user_api, bool, 0444);
++MODULE_PARM_DESC(psys_user_api, "Create /dev/ipu-psysN (default: off)");
++
+ static int ipu_psys_probe(struct ipu_bus_device *adev)
+ {
+ 	struct ipu_device *isp = adev->isp;
+@@ -1243,7 +1252,9 @@ static int ipu_psys_probe(struct ipu_bus_device *adev)
+ 	cdev_init(&psys->cdev, &ipu_psys_fops);
+ 	psys->cdev.owner = ipu_psys_fops.owner;
+ 
+-	rval = cdev_add(&psys->cdev, MKDEV(MAJOR(ipu_psys_dev_t), minor), 1);
++	rval = psys_user_api ?
++		cdev_add(&psys->cdev, MKDEV(MAJOR(ipu_psys_dev_t), minor), 1) :
++		0;
+ 	if (rval) {
+ 		dev_err(&adev->dev, "cdev_add failed (%d)\n", rval);
+ 		goto out_unlock;
+@@ -1349,7 +1360,8 @@ static int ipu_psys_probe(struct ipu_bus_device *adev)
+ 
+ 	psys->dev.parent = &adev->dev;
+ 	psys->dev.bus = &ipu_psys_bus;
+-	psys->dev.devt = MKDEV(MAJOR(ipu_psys_dev_t), minor);
++	if (psys_user_api)
++		psys->dev.devt = MKDEV(MAJOR(ipu_psys_dev_t), minor);
+ 	psys->dev.release = ipu_psys_dev_release;
+ 	dev_set_name(&psys->dev, "ipu-psys%d", minor);
+ 	rval = device_register(&psys->dev);
+@@ -1403,7 +1415,8 @@ out_resources_started_free:
+ 	ipu_psys_resource_pool_cleanup(&psys->resource_pool_started);
+ out_mutex_destroy:
+ 	mutex_destroy(&psys->mutex);
+-	cdev_del(&psys->cdev);
++	if (psys_user_api)
++		cdev_del(&psys->cdev);
+ 	if (psys->sched_cmd_thread) {
+ 		kthread_stop(psys->sched_cmd_thread);
+ 		psys->sched_cmd_thread = NULL;
+@@ -1466,7 +1479,8 @@ static void ipu_psys_remove(struct ipu_bus_device *adev)
+ 	device_unregister(&psys->dev);
+ 
+ 	clear_bit(MINOR(psys->cdev.dev), ipu_psys_devices);
+-	cdev_del(&psys->cdev);
++	if (psys_user_api)
++		cdev_del(&psys->cdev);
+ 
+ 	mutex_unlock(&ipu_psys_mutex);
+ 

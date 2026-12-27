@@ -1,0 +1,652 @@
+diff --git a/Makefile b/Makefile
+index daad493..f178c1f 100644
+--- a/Makefile
++++ b/Makefile
+@@ -33,7 +33,8 @@ endif
+ #   v4    (package B): x86-64-v4 code generation, with the FP/SIMD register
+ #                      classes explicitly disabled again (-mgeneral-regs-only)
+ #                      because the kernel does not preserve FPU/SIMD state.
+-KCFLAGS_BASIC	?= -O2 -march=x86-64 -mtune=generic -fno-strict-aliasing
++KCFLAGS_BASIC	?= -O2 -march=x86-64 -mtune=generic -fno-strict-aliasing \
++		   -ftrivial-auto-var-init=zero
+ KCFLAGS_V4	?= -O3 -march=x86-64-v4 -mtune=generic -fno-strict-aliasing \
+ 		   -mgeneral-regs-only
+ 
+diff --git a/scripts/fetch-firmware.sh b/scripts/fetch-firmware.sh
+index ec2fb75..21faa52 100755
+--- a/scripts/fetch-firmware.sh
++++ b/scripts/fetch-firmware.sh
+@@ -189,6 +189,11 @@ printf 'work directory : %s (%s MiB free)\n' "$work" "$mb"
+ printf 'Downloading Microsoft Surface Pro 7 driver package (~678 MB)...\n'
+ curl -fL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 "$MSI_URL" -o "$msi"
+ 
++if [ -n "${VERIFY_CMD:-}" ]; then
++	printf 'Checking Microsoft signature...\n'
++	"$VERIFY_CMD" "$msi" || { rm -f "$msi"; die "signature check failed; nothing was installed"; }
++fi
++
+ printf 'Extracting...\n'
+ rm -rf "$extract"
+ mkdir -p "$extract"
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu-cpd.c b/src/intel-ipu4/drivers/media/pci/intel/ipu-cpd.c
+index 566f6f3..8e8ccfa 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu-cpd.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu-cpd.c
+@@ -168,6 +168,12 @@ static int ipu_cpd_parse_module_data(struct ipu_device *isp,
+ 	dir_hdr = module_data + module_data_hdr->hdr_len;
+ 	dir_ent = (struct ipu_cpd_ent *)(dir_hdr + 1);
+ 
++	/* pkg_dir has room for the header and MAX_PKG_DIR_ENT_CNT - 1 entries */
++	if (dir_hdr->ent_cnt >= MAX_PKG_DIR_ENT_CNT) {
++		dev_err(&isp->pdev->dev, "Too many firmware components\n");
++		return -EINVAL;
++	}
++
+ 	pkg_dir[0] = PKG_DIR_HDR_MARK;
+ 	/* pkg_dir entry count = component count + pkg_dir header */
+ 	pkg_dir[1] = dir_hdr->ent_cnt + 1;
+@@ -426,8 +432,9 @@ int ipu_cpd_validate_cpd_file(struct ipu_device *isp,
+ 		return -EINVAL;
+ 	}
+ 
+-	/* Check for CPD file marker */
+-	if (hdr->hdr_mark != CPD_HDR_MARK) {
++	/* Check for CPD file marker, manifest, metadata and moduledata */
++	if (hdr->hdr_mark != CPD_HDR_MARK ||
++	    hdr->ent_cnt <= CPD_MODULEDATA_IDX) {
+ 		dev_err(&isp->pdev->dev, "Invalid CPD header\n");
+ 		return -EINVAL;
+ 	}
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu-fw-com.c b/src/intel-ipu4/drivers/media/pci/intel/ipu-fw-com.c
+index a4f5a9d..6e90f30 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu-fw-com.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu-fw-com.c
+@@ -94,6 +94,11 @@ struct ipu_fw_com_context {
+ 	unsigned int num_input_queues;
+ 	unsigned int num_output_queues;
+ 
++	/*
++	 * Private copies of the queue descriptors. The firmware gets its own
++	 * copy in shared memory, which it can write to, so nothing there may
++	 * ever be used as a pointer, a size or a register number again.
++	 */
+ 	struct ipu_fw_sys_queue *input_queue;	/* array of host to SP queues */
+ 	struct ipu_fw_sys_queue *output_queue;	/* array of SP to host */
+ 
+@@ -158,15 +163,6 @@ static unsigned int curr_index(void __iomem *q_dmem,
+ 			 (dir == DIR_RECV ? FW_COM_RD_REG : FW_COM_WR_REG));
+ }
+ 
+-static unsigned int inc_index(void __iomem *q_dmem, struct ipu_fw_sys_queue *q,
+-			      enum message_direction dir)
+-{
+-	unsigned int index;
+-
+-	index = curr_index(q_dmem, dir) + 1;
+-	return index >= q->size ? 0 : index;
+-}
+-
+ static unsigned int ipu_sys_queue_buf_size(unsigned int size,
+ 					   unsigned int token_size)
+ {
+@@ -205,6 +201,7 @@ void *ipu_fw_com_prepare(struct ipu_fw_com_cfg *cfg,
+ 	unsigned int sizeinput = 0, sizeoutput = 0;
+ 	unsigned long attrs = 0;
+ 	struct ipu_fw_sys_queue_res res;
++	void *shared_in, *shared_out;
+ 
+ 	/* error handling */
+ 	if (!cfg || !cfg->cell_start || !cfg->cell_ready)
+@@ -249,7 +246,17 @@ void *ipu_fw_com_prepare(struct ipu_fw_com_cfg *cfg,
+ 	ctx->attrs = attrs;
+ 	if (!ctx->dma_buffer) {
+ 		dev_err(&ctx->adev->dev, "failed to allocate dma memory\n");
+-		return NULL;
++		goto err_free;
++	}
++
++	ctx->input_queue = kcalloc(cfg->num_input_queues,
++				   sizeof(*ctx->input_queue), GFP_KERNEL);
++	ctx->output_queue = kcalloc(cfg->num_output_queues,
++				    sizeof(*ctx->output_queue), GFP_KERNEL);
++	if (!ctx->input_queue || !ctx->output_queue) {
++		dma_free_attrs(&ctx->adev->dev, sizeall, ctx->dma_buffer,
++			       ctx->dma_addr, attrs);
++		goto err_free;
+ 	}
+ 
+ 	ctx->dma_size = sizeall;
+@@ -260,11 +267,11 @@ void *ipu_fw_com_prepare(struct ipu_fw_com_cfg *cfg,
+ 	fw_cfg = (struct ipu_fw_syscom_config *)ctx->config_host_addr;
+ 	offset = roundup(sizeof(struct ipu_fw_syscom_config), 8);
+ 
+-	ctx->input_queue = ctx->dma_buffer + offset;
++	shared_in = ctx->dma_buffer + offset;
+ 	ctx->input_queue_vied_addr = ctx->dma_addr + offset;
+ 	offset += cfg->num_input_queues * sizeof(struct ipu_fw_sys_queue);
+ 
+-	ctx->output_queue = ctx->dma_buffer + offset;
++	shared_out = ctx->dma_buffer + offset;
+ 	ctx->output_queue_vied_addr = ctx->dma_addr + offset;
+ 	offset += cfg->num_output_queues * sizeof(struct ipu_fw_sys_queue);
+ 
+@@ -299,6 +306,12 @@ void *ipu_fw_com_prepare(struct ipu_fw_com_cfg *cfg,
+ 			       cfg->output[i].token_size, &res);
+ 	}
+ 
++	/* the firmware's copies */
++	memcpy(shared_in, ctx->input_queue,
++	       cfg->num_input_queues * sizeof(*ctx->input_queue));
++	memcpy(shared_out, ctx->output_queue,
++	       cfg->num_output_queues * sizeof(*ctx->output_queue));
++
+ 	/* copy firmware specific data */
+ 	if (cfg->specific_addr && cfg->specific_size) {
+ 		memcpy((void *)ctx->specific_host_addr,
+@@ -315,6 +328,13 @@ void *ipu_fw_com_prepare(struct ipu_fw_com_cfg *cfg,
+ 	clflush_cache_range(ctx->dma_buffer, sizeall);
+ 
+ 	return ctx;
++
++err_free:
++	kfree(ctx->input_queue);
++	kfree(ctx->output_queue);
++	kfree(ctx);
++
++	return NULL;
+ }
+ EXPORT_SYMBOL_GPL(ipu_fw_com_prepare);
+ 
+@@ -364,6 +384,8 @@ int ipu_fw_com_release(struct ipu_fw_com_context *ctx, unsigned int force)
+ 	dma_free_attrs(&ctx->adev->dev, ctx->dma_size,
+ 		       ctx->dma_buffer, ctx->dma_addr,
+ 		       ctx->attrs);
++	kfree(ctx->input_queue);
++	kfree(ctx->output_queue);
+ 	kfree(ctx);
+ 	return 0;
+ }
+@@ -395,7 +417,6 @@ void *ipu_send_get_token(struct ipu_fw_com_context *ctx, int q_nbr)
+ 	void __iomem *q_dmem = ctx->dmem_addr + q->wr_reg * 4;
+ 	unsigned int wr, rd;
+ 	unsigned int packets;
+-	unsigned int index;
+ 
+ 	wr = readl(q_dmem + FW_COM_WR_REG);
+ 	rd = readl(q_dmem + FW_COM_RD_REG);
+@@ -408,9 +429,8 @@ void *ipu_send_get_token(struct ipu_fw_com_context *ctx, int q_nbr)
+ 	if (packets <= 0)
+ 		return NULL;
+ 
+-	index = curr_index(q_dmem, DIR_SEND);
+-
+-	return (void *)(unsigned long)q->host_address + (index * q->token_size);
++	/* Use the value that was checked; the register may have changed. */
++	return (void *)(unsigned long)q->host_address + (wr * q->token_size);
+ }
+ EXPORT_SYMBOL_GPL(ipu_send_get_token);
+ 
+@@ -418,16 +438,16 @@ void ipu_send_put_token(struct ipu_fw_com_context *ctx, int q_nbr)
+ {
+ 	struct ipu_fw_sys_queue *q = &ctx->input_queue[q_nbr];
+ 	void __iomem *q_dmem = ctx->dmem_addr + q->wr_reg * 4;
+-	int index = curr_index(q_dmem, DIR_SEND);
+-	void *addr = (void *)(unsigned long)q->host_address +
+-				(index * q->token_size);
++	unsigned int index = curr_index(q_dmem, DIR_SEND);
++	void *addr;
+ 
+-	clflush_cache_range(addr, q->token_size);
++	if (!is_index_valid(q, index))
++		return;
+ 
+-	/* Increment index */
+-	index = inc_index(q_dmem, q, DIR_SEND);
++	addr = (void *)(unsigned long)q->host_address + index * q->token_size;
++	clflush_cache_range(addr, q->token_size);
+ 
+-	writel(index, q_dmem + FW_COM_WR_REG);
++	writel(index + 1 >= q->size ? 0 : index + 1, q_dmem + FW_COM_WR_REG);
+ }
+ EXPORT_SYMBOL_GPL(ipu_send_put_token);
+ 
+@@ -461,7 +481,11 @@ void ipu_recv_put_token(struct ipu_fw_com_context *ctx, int q_nbr)
+ {
+ 	struct ipu_fw_sys_queue *q = &ctx->output_queue[q_nbr];
+ 	void __iomem *q_dmem = ctx->dmem_addr + q->wr_reg * 4;
+-	unsigned int rd = inc_index(q_dmem, q, DIR_RECV);
++	unsigned int rd = curr_index(q_dmem, DIR_RECV);
++
++	if (!is_index_valid(q, rd))
++		return;
++	rd = rd + 1 >= q->size ? 0 : rd + 1;
+ 
+ 	/* Release index */
+ 	writel(rd, q_dmem + FW_COM_RD_REG);
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-queue.c b/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-queue.c
+index a1a0fae..dbaeaf9 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-queue.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-queue.c
+@@ -49,11 +49,15 @@ static int queue_setup(struct vb2_queue *q,
+ 	if (!*num_planes) {
+ 		use_fmt = true;
+ 		*num_planes = av->mpix.num_planes;
++	} else if (*num_planes != av->mpix.num_planes) {
++		return -EINVAL;
+ 	}
+ 
+ 	for (i = 0; i < *num_planes; i++) {
+ 		if (use_fmt)
+ 			sizes[i] = av->mpix.plane_fmt[i].sizeimage;
++		else if (sizes[i] < av->mpix.plane_fmt[i].sizeimage)
++			return -EINVAL;
+ 		alloc_devs[i] = aq->dev;
+ 		dev_dbg(&av->isys->adev->dev,
+ 			"%s: queue setup: plane %d size %u\n",
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-video.c b/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-video.c
+index 20144e4..8e1258e 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-video.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-video.c
+@@ -690,10 +690,20 @@ static int vidioc_s_fmt_vid_cap_mplane(struct file *file, void *fh,
+ {
+ 	struct ipu_isys_video *av = video_drvdata(file);
+ 
+-	if (av->aq.vbq.streaming)
++	const struct ipu_isys_pixelformat *pfmt;
++
++	/*
++	 * Not only while streaming: buffers that were already checked against
++	 * the old size must not be used with a larger image.
++	 */
++	if (vb2_is_busy(&av->aq.vbq))
+ 		return -EBUSY;
+ 
+-	av->pfmt = av->try_fmt_vid_mplane(av, &f->fmt.pix_mp);
++	pfmt = av->try_fmt_vid_mplane(av, &f->fmt.pix_mp);
++	if (!pfmt)
++		return -EINVAL;
++
++	av->pfmt = pfmt;
+ 	av->mpix = f->fmt.pix_mp;
+ 
+ 	return 0;
+@@ -754,13 +764,19 @@ static int vidioc_s_fmt_vid_cap(struct file *file, void *fh,
+ {
+ 	struct ipu_isys_video *av = video_drvdata(file);
+ 	struct v4l2_pix_format_mplane mpix = { 0 };
++	const struct ipu_isys_pixelformat *pfmt;
+ 
+-	if (av->aq.vbq.streaming)
++	/* See vidioc_s_fmt_vid_cap_mplane(). */
++	if (vb2_is_busy(&av->aq.vbq))
+ 		return -EBUSY;
+ 
+ 	fmt_sp_to_mp(&mpix, &f->fmt.pix);
+ 
+-	av->pfmt = av->try_fmt_vid_mplane(av, &mpix);
++	pfmt = av->try_fmt_vid_mplane(av, &mpix);
++	if (!pfmt)
++		return -EINVAL;
++
++	av->pfmt = pfmt;
+ 	av->mpix = mpix;
+ 
+ 	fmt_mp_to_sp(&f->fmt.pix, &mpix);
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu-isys.c b/src/intel-ipu4/drivers/media/pci/intel/ipu-isys.c
+index c248209..c8f9cbc 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu-isys.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu-isys.c
+@@ -928,6 +928,9 @@ static int ipu_isys_init_debugfs(struct ipu_isys *isys)
+ 	struct dentry *file;
+ 	struct dentry *dir;
+ 
++	if (!isys->adev->isp->ipu_dir)
++		return 0;
++
+ 	dir = debugfs_create_dir("isys", isys->adev->isp->ipu_dir);
+ 	if (IS_ERR(dir))
+ 		return -ENOMEM;
+@@ -1030,14 +1033,23 @@ void ipu_put_fw_mgs_buffer(struct ipu_isys *isys, u64 data)
+ {
+ 	struct isys_fw_msgs *msg;
+ 	u64 *ptr = (u64 *)(unsigned long)data;
++	unsigned long flags;
+ 
+ 	if (!ptr)
+ 		return;
+ 
+-	spin_lock(&isys->listlock);
+-	msg = container_of(ptr, struct isys_fw_msgs, fw_msg.dummy);
+-	list_move(&msg->head, &isys->framebuflist);
+-	spin_unlock(&isys->listlock);
++	/*
++	 * The value may come from the firmware. Only accept a buffer that was
++	 * really handed out, never turn the value itself into a pointer.
++	 */
++	spin_lock_irqsave(&isys->listlock, flags);
++	list_for_each_entry(msg, &isys->framebuflist_fw, head) {
++		if (&msg->fw_msg.dummy == ptr) {
++			list_move(&msg->head, &isys->framebuflist);
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&isys->listlock, flags);
+ }
+ EXPORT_SYMBOL_GPL(ipu_put_fw_mgs_buffer);
+ 
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu-psys.c b/src/intel-ipu4/drivers/media/pci/intel/ipu-psys.c
+index 9fc9d06..102c52a 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu-psys.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu-psys.c
+@@ -1056,6 +1056,9 @@ static int ipu_psys_init_debugfs(struct ipu_psys *psys)
+ 	struct dentry *file;
+ 	struct dentry *dir;
+ 
++	if (!psys->adev->isp->ipu_dir)
++		return 0;
++
+ 	dir = debugfs_create_dir("psys", psys->adev->isp->ipu_dir);
+ 	if (IS_ERR(dir))
+ 		return -ENOMEM;
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu.c b/src/intel-ipu4/drivers/media/pci/intel/ipu.c
+index 98b825b..566f193 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu.c
+@@ -241,12 +241,19 @@ DEFINE_SIMPLE_ATTRIBUTE(cpd_fw_fops, NULL, cpd_fw_reload, "%llu\n");
+ 
+ #endif /* CONFIG_DEBUG_FS */
+ 
++static bool enable_debugfs;
++module_param(enable_debugfs, bool, 0444);
++MODULE_PARM_DESC(enable_debugfs, "Create debugfs files (default: off)");
++
+ static int ipu_init_debugfs(struct ipu_device *isp)
+ {
+ #ifdef CONFIG_DEBUG_FS
+ 	struct dentry *file;
+ 	struct dentry *dir;
+ 
++	if (!enable_debugfs)
++		return 0;
++
+ 	dir = debugfs_create_dir(pci_name(isp->pdev), NULL);
+ 	if (!dir)
+ 		return -ENOMEM;
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4-css/lib2600/isysapi/src/ia_css_isys_private.c b/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4-css/lib2600/isysapi/src/ia_css_isys_private.c
+index 4379e20..39d75e0 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4-css/lib2600/isysapi/src/ia_css_isys_private.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4-css/lib2600/isysapi/src/ia_css_isys_private.c
+@@ -877,6 +877,9 @@ int ia_css_isys_extract_fw_response(
+ 	verifret(token, EFAULT);	/* Host Consistency */
+ 	verifret(received_response, EFAULT);	/* Host Consistency */
+ 
++	/* Used as an array index below, so check it first. */
++	verifret(token->resp_info.stream_handle < STREAM_ID_MAX, EINVAL);
++
+ 	resp_info_css_to_host(&(token->resp_info), received_response);
+ 
+ 	switch (token->resp_info.type) {
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4-css/lib2600/isysapi/src/ia_css_isys_public.c b/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4-css/lib2600/isysapi/src/ia_css_isys_public.c
+index 0e49af6..58241ef 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4-css/lib2600/isysapi/src/ia_css_isys_public.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4-css/lib2600/isysapi/src/ia_css_isys_public.c
+@@ -1033,6 +1033,8 @@ int ia_css_isys_stream_handle_response(
+ 			ctx->sys, BASE_MSG_RECV_QUEUES, &token);
+ 	verifret(retval != FW_ERROR_BAD_ADDRESS, EFAULT);
+ 	verifret(retval >= 0, EINVAL);
++	/* 0: nothing was copied, so token holds no message */
++	verifret(retval > 0, EPERM);
+ 	retval = ia_css_isys_extract_fw_response(
+ 			ctx, &token, received_response);
+ 	verifret(retval == 0, retval);
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4-css/lib2600/port/src/recv_port.c b/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4-css/lib2600/port/src/recv_port.c
+index 2433ba9..6a81378 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4-css/lib2600/port/src/recv_port.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4-css/lib2600/port/src/recv_port.c
+@@ -61,6 +61,10 @@ recv_port_available(const struct recv_port *p)
+ 	int wr = (int)regmem_load_32(p->mem_addr, p->wr_reg, p->ssid);
+ 	int rd = (int)regmem_load_32(p->mem_addr, p->rd_reg, p->ssid);
+ 
++	/* The firmware can write these registers; do not trust them. */
++	if ((unsigned int)wr >= p->size || (unsigned int)rd >= p->size)
++		return 0;
++
+ 	return OP_std_modadd(wr, -rd, p->size);
+ }
+ 
+@@ -69,7 +73,11 @@ recv_port_copy(const struct recv_port *p, unsigned int i, void *data)
+ {
+ 	unsigned int rd   = recv_port_index(p, i);
+ 	unsigned int token_size = p->token_size;
+-	buffer_address addr = p->buffer + (rd * token_size);
++	buffer_address addr;
++
++	if (rd >= p->size)
++		rd = 0;
++	addr = p->buffer + (rd * token_size);
+ #ifndef __VIED_CELL
+ 	ia_css_cpu_mem_cache_invalidate((void *)HOST_ADDRESS(p->buffer),
+ 					token_size*p->size);
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4-css/lib2600/port/src/send_port.c b/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4-css/lib2600/port/src/send_port.c
+index b0dfe41..c9f82ac 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4-css/lib2600/port/src/send_port.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4-css/lib2600/port/src/send_port.c
+@@ -60,6 +60,10 @@ send_port_available(const struct send_port *p)
+ 	int rd   = (int)regmem_load_32(p->mem_addr, p->rd_reg, p->ssid);
+ 	int wr   = (int)regmem_load_32(p->mem_addr, p->wr_reg, p->ssid);
+ 
++	/* The firmware can write these registers; do not trust them. */
++	if ((unsigned int)wr >= p->size || (unsigned int)rd >= p->size)
++		return 0;
++
+ 	return OP_std_modadd(rd, -(wr+1), p->size);
+ }
+ 
+@@ -68,7 +72,11 @@ send_port_copy(const struct send_port *p, unsigned int i, const void *data)
+ {
+ 	unsigned int wr   = send_port_index(p, i);
+ 	unsigned int token_size = p->token_size;
+-	buffer_address addr = p->buffer + (wr * token_size);
++	buffer_address addr;
++
++	if (wr >= p->size)
++		wr = 0;
++	addr = p->buffer + (wr * token_size);
+ 
+ 	buffer_store(addr, data, token_size, p->mmid);
+ #ifndef __VIED_CELL
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4-css/lib2600psys/lib/port/src/recv_port.c b/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4-css/lib2600psys/lib/port/src/recv_port.c
+index 2433ba9..6a81378 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4-css/lib2600psys/lib/port/src/recv_port.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4-css/lib2600psys/lib/port/src/recv_port.c
+@@ -61,6 +61,10 @@ recv_port_available(const struct recv_port *p)
+ 	int wr = (int)regmem_load_32(p->mem_addr, p->wr_reg, p->ssid);
+ 	int rd = (int)regmem_load_32(p->mem_addr, p->rd_reg, p->ssid);
+ 
++	/* The firmware can write these registers; do not trust them. */
++	if ((unsigned int)wr >= p->size || (unsigned int)rd >= p->size)
++		return 0;
++
+ 	return OP_std_modadd(wr, -rd, p->size);
+ }
+ 
+@@ -69,7 +73,11 @@ recv_port_copy(const struct recv_port *p, unsigned int i, void *data)
+ {
+ 	unsigned int rd   = recv_port_index(p, i);
+ 	unsigned int token_size = p->token_size;
+-	buffer_address addr = p->buffer + (rd * token_size);
++	buffer_address addr;
++
++	if (rd >= p->size)
++		rd = 0;
++	addr = p->buffer + (rd * token_size);
+ #ifndef __VIED_CELL
+ 	ia_css_cpu_mem_cache_invalidate((void *)HOST_ADDRESS(p->buffer),
+ 					token_size*p->size);
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4-css/lib2600psys/lib/port/src/send_port.c b/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4-css/lib2600psys/lib/port/src/send_port.c
+index b0dfe41..c9f82ac 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4-css/lib2600psys/lib/port/src/send_port.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4-css/lib2600psys/lib/port/src/send_port.c
+@@ -60,6 +60,10 @@ send_port_available(const struct send_port *p)
+ 	int rd   = (int)regmem_load_32(p->mem_addr, p->rd_reg, p->ssid);
+ 	int wr   = (int)regmem_load_32(p->mem_addr, p->wr_reg, p->ssid);
+ 
++	/* The firmware can write these registers; do not trust them. */
++	if ((unsigned int)wr >= p->size || (unsigned int)rd >= p->size)
++		return 0;
++
+ 	return OP_std_modadd(rd, -(wr+1), p->size);
+ }
+ 
+@@ -68,7 +72,11 @@ send_port_copy(const struct send_port *p, unsigned int i, const void *data)
+ {
+ 	unsigned int wr   = send_port_index(p, i);
+ 	unsigned int token_size = p->token_size;
+-	buffer_address addr = p->buffer + (wr * token_size);
++	buffer_address addr;
++
++	if (wr >= p->size)
++		wr = 0;
++	addr = p->buffer + (wr * token_size);
+ 
+ 	buffer_store(addr, data, token_size, p->mmid);
+ #ifndef __VIED_CELL
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4p-css/lib2600/isysapi/src/ia_css_isys_private.c b/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4p-css/lib2600/isysapi/src/ia_css_isys_private.c
+index 4379e20..39d75e0 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4p-css/lib2600/isysapi/src/ia_css_isys_private.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4p-css/lib2600/isysapi/src/ia_css_isys_private.c
+@@ -877,6 +877,9 @@ int ia_css_isys_extract_fw_response(
+ 	verifret(token, EFAULT);	/* Host Consistency */
+ 	verifret(received_response, EFAULT);	/* Host Consistency */
+ 
++	/* Used as an array index below, so check it first. */
++	verifret(token->resp_info.stream_handle < STREAM_ID_MAX, EINVAL);
++
+ 	resp_info_css_to_host(&(token->resp_info), received_response);
+ 
+ 	switch (token->resp_info.type) {
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4p-css/lib2600/isysapi/src/ia_css_isys_public.c b/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4p-css/lib2600/isysapi/src/ia_css_isys_public.c
+index 0e49af6..58241ef 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4p-css/lib2600/isysapi/src/ia_css_isys_public.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4p-css/lib2600/isysapi/src/ia_css_isys_public.c
+@@ -1033,6 +1033,8 @@ int ia_css_isys_stream_handle_response(
+ 			ctx->sys, BASE_MSG_RECV_QUEUES, &token);
+ 	verifret(retval != FW_ERROR_BAD_ADDRESS, EFAULT);
+ 	verifret(retval >= 0, EINVAL);
++	/* 0: nothing was copied, so token holds no message */
++	verifret(retval > 0, EPERM);
+ 	retval = ia_css_isys_extract_fw_response(
+ 			ctx, &token, received_response);
+ 	verifret(retval == 0, retval);
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4p-css/lib2600/port/src/recv_port.c b/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4p-css/lib2600/port/src/recv_port.c
+index 31b36e9..534f25d 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4p-css/lib2600/port/src/recv_port.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4p-css/lib2600/port/src/recv_port.c
+@@ -60,6 +60,10 @@ recv_port_available(const struct recv_port *p)
+ 	int wr = (int)regmem_load_32(p->mem_addr, p->wr_reg, p->ssid);
+ 	int rd = (int)regmem_load_32(p->mem_addr, p->rd_reg, p->ssid);
+ 
++	/* The firmware can write these registers; do not trust them. */
++	if ((unsigned int)wr >= p->size || (unsigned int)rd >= p->size)
++		return 0;
++
+ 	return OP_std_modadd(wr, -rd, p->size);
+ }
+ 
+@@ -68,7 +72,11 @@ recv_port_copy(const struct recv_port *p, unsigned int i, void *data)
+ {
+ 	unsigned int rd   = recv_port_index(p, i);
+ 	unsigned int token_size = p->token_size;
+-	buffer_address addr = p->buffer + (rd * token_size);
++	buffer_address addr;
++
++	if (rd >= p->size)
++		rd = 0;
++	addr = p->buffer + (rd * token_size);
+ #ifndef __VIED_CELL
+ 	ia_css_cpu_mem_cache_invalidate((void *)HOST_ADDRESS(p->buffer),
+ 					token_size*p->size);
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4p-css/lib2600/port/src/send_port.c b/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4p-css/lib2600/port/src/send_port.c
+index 8d1fba0..22a8c89 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4p-css/lib2600/port/src/send_port.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4p-css/lib2600/port/src/send_port.c
+@@ -59,6 +59,10 @@ send_port_available(const struct send_port *p)
+ 	int rd   = (int)regmem_load_32(p->mem_addr, p->rd_reg, p->ssid);
+ 	int wr   = (int)regmem_load_32(p->mem_addr, p->wr_reg, p->ssid);
+ 
++	/* The firmware can write these registers; do not trust them. */
++	if ((unsigned int)wr >= p->size || (unsigned int)rd >= p->size)
++		return 0;
++
+ 	return OP_std_modadd(rd, -(wr+1), p->size);
+ }
+ 
+@@ -67,7 +71,11 @@ send_port_copy(const struct send_port *p, unsigned int i, const void *data)
+ {
+ 	unsigned int wr   = send_port_index(p, i);
+ 	unsigned int token_size = p->token_size;
+-	buffer_address addr = p->buffer + (wr * token_size);
++	buffer_address addr;
++
++	if (wr >= p->size)
++		wr = 0;
++	addr = p->buffer + (wr * token_size);
+ 
+ 	buffer_store(addr, data, token_size, p->mmid);
+ #ifndef __VIED_CELL
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4p-css/lib2600psys/lib/port/src/recv_port.c b/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4p-css/lib2600psys/lib/port/src/recv_port.c
+index 31b36e9..534f25d 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4p-css/lib2600psys/lib/port/src/recv_port.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4p-css/lib2600psys/lib/port/src/recv_port.c
+@@ -60,6 +60,10 @@ recv_port_available(const struct recv_port *p)
+ 	int wr = (int)regmem_load_32(p->mem_addr, p->wr_reg, p->ssid);
+ 	int rd = (int)regmem_load_32(p->mem_addr, p->rd_reg, p->ssid);
+ 
++	/* The firmware can write these registers; do not trust them. */
++	if ((unsigned int)wr >= p->size || (unsigned int)rd >= p->size)
++		return 0;
++
+ 	return OP_std_modadd(wr, -rd, p->size);
+ }
+ 
+@@ -68,7 +72,11 @@ recv_port_copy(const struct recv_port *p, unsigned int i, void *data)
+ {
+ 	unsigned int rd   = recv_port_index(p, i);
+ 	unsigned int token_size = p->token_size;
+-	buffer_address addr = p->buffer + (rd * token_size);
++	buffer_address addr;
++
++	if (rd >= p->size)
++		rd = 0;
++	addr = p->buffer + (rd * token_size);
+ #ifndef __VIED_CELL
+ 	ia_css_cpu_mem_cache_invalidate((void *)HOST_ADDRESS(p->buffer),
+ 					token_size*p->size);
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4p-css/lib2600psys/lib/port/src/send_port.c b/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4p-css/lib2600psys/lib/port/src/send_port.c
+index 8d1fba0..22a8c89 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4p-css/lib2600psys/lib/port/src/send_port.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4p-css/lib2600psys/lib/port/src/send_port.c
+@@ -59,6 +59,10 @@ send_port_available(const struct send_port *p)
+ 	int rd   = (int)regmem_load_32(p->mem_addr, p->rd_reg, p->ssid);
+ 	int wr   = (int)regmem_load_32(p->mem_addr, p->wr_reg, p->ssid);
+ 
++	/* The firmware can write these registers; do not trust them. */
++	if ((unsigned int)wr >= p->size || (unsigned int)rd >= p->size)
++		return 0;
++
+ 	return OP_std_modadd(rd, -(wr+1), p->size);
+ }
+ 
+@@ -67,7 +71,11 @@ send_port_copy(const struct send_port *p, unsigned int i, const void *data)
+ {
+ 	unsigned int wr   = send_port_index(p, i);
+ 	unsigned int token_size = p->token_size;
+-	buffer_address addr = p->buffer + (wr * token_size);
++	buffer_address addr;
++
++	if (wr >= p->size)
++		wr = 0;
++	addr = p->buffer + (wr * token_size);
+ 
+ 	buffer_store(addr, data, token_size, p->mmid);
+ #ifndef __VIED_CELL

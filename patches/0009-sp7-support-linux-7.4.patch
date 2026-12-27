@@ -1,0 +1,303 @@
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-csi2-be-soc.c b/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-csi2-be-soc.c
+index 43938b8..55a11fa 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-csi2-be-soc.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-csi2-be-soc.c
+@@ -14,6 +14,7 @@
+ #include "ipu-isys-csi2-be.h"
+ #include "ipu-isys-subdev.h"
+ #include "ipu-isys-video.h"
++#include "sp7-subdev-compat.h"
+ 
+ /*
+  * Raw bayer format pixel order MUST BE MAINTAINED in groups of four codes.
+@@ -208,12 +209,16 @@ ipu_isys_csi2_be_soc_set_sel(struct v4l2_subdev *sd,
+ 	return -EINVAL;
+ }
+ 
++SP7_WRAP_FMT(ipu_isys_subdev_set_ffmt)
++SP7_WRAP_SEL(ipu_isys_subdev_get_sel)
++SP7_WRAP_SEL(ipu_isys_csi2_be_soc_set_sel)
++
+ static const struct v4l2_subdev_pad_ops csi2_be_soc_sd_pad_ops = {
+ 	.link_validate = __subdev_link_validate,
+ 	.get_fmt = ipu_isys_subdev_get_ffmt,
+-	.set_fmt = ipu_isys_subdev_set_ffmt,
+-	.get_selection = ipu_isys_subdev_get_sel,
+-	.set_selection = ipu_isys_csi2_be_soc_set_sel,
++	.set_fmt = SP7_OP(ipu_isys_subdev_set_ffmt),
++	.get_selection = SP7_OP(ipu_isys_subdev_get_sel),
++	.set_selection = SP7_OP(ipu_isys_csi2_be_soc_set_sel),
+ 	.enum_mbus_code = ipu_isys_subdev_enum_mbus_code,
+ 	.set_routing = ipu_isys_subdev_set_routing,
+ 	.enable_streams = csi2_be_soc_enable_streams,
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-csi2-be.c b/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-csi2-be.c
+index 0a5aae6..61f2863 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-csi2-be.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-csi2-be.c
+@@ -14,6 +14,7 @@
+ #include "ipu-isys-csi2-be.h"
+ #include "ipu-isys-subdev.h"
+ #include "ipu-isys-video.h"
++#include "sp7-subdev-compat.h"
+ 
+ /*
+  * Raw bayer format pixel order MUST BE MAINTAINED in groups of four codes.
+@@ -131,12 +132,16 @@ static int ipu_isys_csi2_be_set_sel(struct v4l2_subdev *sd,
+ 	return ipu_isys_subdev_set_sel(sd, state, sel);
+ }
+ 
++SP7_WRAP_FMT(ipu_isys_subdev_set_ffmt)
++SP7_WRAP_SEL(ipu_isys_subdev_get_sel)
++SP7_WRAP_SEL(ipu_isys_csi2_be_set_sel)
++
+ static const struct v4l2_subdev_pad_ops csi2_be_sd_pad_ops = {
+ 	.link_validate = __subdev_link_validate,
+ 	.get_fmt = ipu_isys_subdev_get_ffmt,
+-	.set_fmt = ipu_isys_subdev_set_ffmt,
+-	.get_selection = ipu_isys_subdev_get_sel,
+-	.set_selection = ipu_isys_csi2_be_set_sel,
++	.set_fmt = SP7_OP(ipu_isys_subdev_set_ffmt),
++	.get_selection = SP7_OP(ipu_isys_subdev_get_sel),
++	.set_selection = SP7_OP(ipu_isys_csi2_be_set_sel),
+ 	.enum_mbus_code = ipu_isys_subdev_enum_mbus_code,
+ };
+ 
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-csi2.c b/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-csi2.c
+index 9d17de4..6dc139c 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-csi2.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-csi2.c
+@@ -22,6 +22,7 @@
+ #define IPU_SOF_SEQID_TRACE
+ #define IPU_EOF_SEQID_TRACE
+ #include "ipu-trace-event.h"
++#include "sp7-subdev-compat.h"
+ 
+ unsigned int ipu_isys_csi2_get_fw_source(struct v4l2_subdev *sd)
+ {
+@@ -596,10 +597,12 @@ static int __subdev_link_validate(struct v4l2_subdev *sd,
+ 	return ipu_isys_subdev_link_validate(sd, link, source_fmt, sink_fmt);
+ }
+ 
++SP7_WRAP_FMT(ipu_isys_csi2_set_fmt)
++
+ static const struct v4l2_subdev_pad_ops csi2_sd_pad_ops = {
+ 	.link_validate = __subdev_link_validate,
+ 	.get_fmt = ipu_isys_csi2_get_fmt,
+-	.set_fmt = ipu_isys_csi2_set_fmt,
++	.set_fmt = SP7_OP(ipu_isys_csi2_set_fmt),
+ 	.enum_mbus_code = ipu_isys_subdev_enum_mbus_code,
+ 	.set_routing = ipu_isys_subdev_set_routing,
+ 	.enable_streams = csi2_enable_streams,
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-tpg.c b/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-tpg.c
+index 10aeec1..6e8ca45 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-tpg.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-tpg.c
+@@ -15,6 +15,7 @@
+ #include "ipu-isys-tpg.h"
+ #include "ipu-isys-video.h"
+ #include "ipu-platform-isys-csi2-reg.h"
++#include "sp7-subdev-compat.h"
+ 
+ #define V4L2_CID_CRLMODULE_BASE (V4L2_CID_USER_BASE + 0x2050)
+ #define V4L2_CID_FRAME_LENGTH_LINES (V4L2_CID_CRLMODULE_BASE + 1)
+@@ -216,9 +217,11 @@ static const struct ipu_isys_pixelformat *ipu_isys_tpg_try_fmt(
+ 		v4l2_ctrl_g_ctrl(tpg->store_csi2_header));
+ }
+ 
++SP7_WRAP_FMT(ipu_isys_tpg_set_ffmt)
++
+ static const struct v4l2_subdev_pad_ops tpg_sd_pad_ops = {
+ 	.get_fmt = ipu_isys_subdev_get_ffmt,
+-	.set_fmt = ipu_isys_tpg_set_ffmt,
++	.set_fmt = SP7_OP(ipu_isys_tpg_set_ffmt),
+ 	.enum_mbus_code = ipu_isys_subdev_enum_mbus_code,
+ };
+ 
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-video.c b/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-video.c
+index 8e1258e..7389f62 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-video.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-video.c
+@@ -30,6 +30,7 @@
+ #include "ipu-trace.h"
+ #include "ipu-fw-isys.h"
+ #include "ipu-fw-com.h"
++#include "sp7-subdev-compat.h"
+ 
+ static unsigned int num_stream_support = IPU_ISYS_NUM_STREAMS;
+ module_param(num_stream_support, uint, 0660);
+@@ -1814,7 +1815,8 @@ static int start_stream_firmware(struct ipu_isys_video *av,
+ 			sel_fmt.pad = source_pad->index;
+ 	}
+ 	if (be_sd &&
+-	    !v4l2_subdev_call(be_sd, pad, get_selection, NULL, &sel_fmt)) {
++	    !v4l2_subdev_call(be_sd, pad, get_selection,
++			      SP7_NO_CLIENT NULL, &sel_fmt)) {
+ 		stream_cfg->crop[0].left_offset = sel_fmt.r.left;
+ 		stream_cfg->crop[0].top_offset = sel_fmt.r.top;
+ 		stream_cfg->crop[0].right_offset = sel_fmt.r.left +
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4-isys-isa.c b/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4-isys-isa.c
+index a9652b6..8e201a0 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4-isys-isa.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu4/ipu4-isys-isa.c
+@@ -21,6 +21,7 @@
+ #include "ipu4-isys-isa.h"
+ #include "ipu-isys-subdev.h"
+ #include "ipu-isys-video.h"
++#include "sp7-subdev-compat.h"
+ 
+ static const u32 isa_supported_codes_pad_sink[] = {
+ 	MEDIA_BUS_FMT_SBGGR14_1X14,
+@@ -194,12 +195,16 @@ static const struct v4l2_subdev_video_ops isa_sd_video_ops = {
+ 	.s_stream = set_stream,
+ };
+ 
++SP7_WRAP_FMT(ipu_isys_subdev_set_ffmt)
++SP7_WRAP_SEL(ipu_isys_subdev_get_sel)
++SP7_WRAP_SEL(ipu_isys_subdev_set_sel)
++
+ static const struct v4l2_subdev_pad_ops isa_sd_pad_ops = {
+ 	.link_validate = ipu_isys_subdev_link_validate,
+ 	.get_fmt = ipu_isys_subdev_get_ffmt,
+-	.set_fmt = ipu_isys_subdev_set_ffmt,
+-	.get_selection = ipu_isys_subdev_get_sel,
+-	.set_selection = ipu_isys_subdev_set_sel,
++	.set_fmt = SP7_OP(ipu_isys_subdev_set_ffmt),
++	.get_selection = SP7_OP(ipu_isys_subdev_get_sel),
++	.set_selection = SP7_OP(ipu_isys_subdev_set_sel),
+ 	.enum_mbus_code = ipu_isys_subdev_enum_mbus_code,
+ };
+ 
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/sp7-subdev-compat.h b/src/intel-ipu4/drivers/media/pci/intel/sp7-subdev-compat.h
+new file mode 100644
+index 0000000..3f31323
+--- /dev/null
++++ b/src/intel-ipu4/drivers/media/pci/intel/sp7-subdev-compat.h
+@@ -0,0 +1,32 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Linux 7.4 added a client info argument to the set_fmt, get_selection and
++ * set_selection pad operations. This driver does not use it, so the functions
++ * keep their old form and get a thin wrapper on new kernels.
++ */
++#ifndef SP7_SUBDEV_COMPAT_H
++#define SP7_SUBDEV_COMPAT_H
++
++#include <linux/version.h>
++#include <media/v4l2-subdev.h>
++
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
++#define SP7_WRAP(fn, type)						\
++static int fn##_ci(struct v4l2_subdev *sd,				\
++		   const struct v4l2_subdev_client_info *ci,		\
++		   struct v4l2_subdev_state *state, struct type *arg)	\
++{									\
++	return fn(sd, state, arg);					\
++}
++#define SP7_OP(fn)		fn##_ci
++#define SP7_NO_CLIENT		NULL,
++#else
++#define SP7_WRAP(fn, type)
++#define SP7_OP(fn)		fn
++#define SP7_NO_CLIENT
++#endif
++
++#define SP7_WRAP_FMT(fn)	SP7_WRAP(fn, v4l2_subdev_format)
++#define SP7_WRAP_SEL(fn)	SP7_WRAP(fn, v4l2_subdev_selection)
++
++#endif /* SP7_SUBDEV_COMPAT_H */
+diff --git a/src/ov5693.c b/src/ov5693.c
+index 354814a..4ee4f99 100644
+--- a/src/ov5693.c
++++ b/src/ov5693.c
+@@ -27,6 +27,7 @@
+ #include <media/v4l2-ctrls.h>
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-fwnode.h>
++#include "intel-ipu4/drivers/media/pci/intel/sp7-subdev-compat.h"
+ 
+ /* System Control */
+ #define OV5693_SW_RESET_REG			CCI_REG8(0x0103)
+@@ -1090,13 +1091,17 @@ static const struct v4l2_subdev_video_ops ov5693_video_ops = {
+ 	.s_stream = ov5693_s_stream,
+ };
+ 
++SP7_WRAP_FMT(ov5693_set_fmt)
++SP7_WRAP_SEL(ov5693_get_selection)
++SP7_WRAP_SEL(ov5693_set_selection)
++
+ static const struct v4l2_subdev_pad_ops ov5693_pad_ops = {
+ 	.enum_mbus_code = ov5693_enum_mbus_code,
+ 	.enum_frame_size = ov5693_enum_frame_size,
+ 	.get_fmt = ov5693_get_fmt,
+-	.set_fmt = ov5693_set_fmt,
+-	.get_selection = ov5693_get_selection,
+-	.set_selection = ov5693_set_selection,
++	.set_fmt = SP7_OP(ov5693_set_fmt),
++	.get_selection = SP7_OP(ov5693_get_selection),
++	.set_selection = SP7_OP(ov5693_set_selection),
+ 	.get_frame_interval = ov5693_get_frame_interval,
+ };
+ 
+diff --git a/src/ov7251.c b/src/ov7251.c
+index cc26472..b6cae5c 100644
+--- a/src/ov7251.c
++++ b/src/ov7251.c
+@@ -21,6 +21,7 @@
+ #include <media/v4l2-ctrls.h>
+ #include <media/v4l2-fwnode.h>
+ #include <media/v4l2-subdev.h>
++#include "intel-ipu4/drivers/media/pci/intel/sp7-subdev-compat.h"
+ 
+ #define OV7251_SC_MODE_SELECT		0x0100
+ #define OV7251_SC_MODE_SELECT_SW_STANDBY	0x0
+@@ -1854,13 +1855,16 @@ static const struct v4l2_subdev_video_ops ov7251_video_ops = {
+ 	.s_stream = ov7251_s_stream,
+ };
+ 
++SP7_WRAP_FMT(ov7251_set_format)
++SP7_WRAP_SEL(ov7251_get_selection)
++
+ static const struct v4l2_subdev_pad_ops ov7251_subdev_pad_ops = {
+ 	.enum_mbus_code = ov7251_enum_mbus_code,
+ 	.enum_frame_size = ov7251_enum_frame_size,
+ 	.enum_frame_interval = ov7251_enum_frame_ival,
+ 	.get_fmt = ov7251_get_format,
+-	.set_fmt = ov7251_set_format,
+-	.get_selection = ov7251_get_selection,
++	.set_fmt = SP7_OP(ov7251_set_format),
++	.get_selection = SP7_OP(ov7251_get_selection),
+ 	.get_frame_interval = ov7251_get_frame_interval,
+ 	.set_frame_interval = ov7251_set_frame_interval,
+ };
+diff --git a/src/ov8865.c b/src/ov8865.c
+index 4c3b30e..6689130 100644
+--- a/src/ov8865.c
++++ b/src/ov8865.c
+@@ -19,6 +19,7 @@
+ #include <media/v4l2-fwnode.h>
+ #include <media/v4l2-image-sizes.h>
+ #include <media/v4l2-mediabus.h>
++#include "intel-ipu4/drivers/media/pci/intel/sp7-subdev-compat.h"
+ 
+ /* Register definitions */
+ 
+@@ -2873,13 +2874,16 @@ static int ov8865_get_frame_interval(struct v4l2_subdev *subdev,
+ 	return 0;
+ }
+ 
++SP7_WRAP_FMT(ov8865_set_fmt)
++SP7_WRAP_SEL(ov8865_get_selection)
++
+ static const struct v4l2_subdev_pad_ops ov8865_subdev_pad_ops = {
+ 	.enum_mbus_code		= ov8865_enum_mbus_code,
+ 	.get_fmt		= ov8865_get_fmt,
+-	.set_fmt		= ov8865_set_fmt,
++	.set_fmt		= SP7_OP(ov8865_set_fmt),
+ 	.enum_frame_size	= ov8865_enum_frame_size,
+-	.get_selection		= ov8865_get_selection,
+-	.set_selection		= ov8865_get_selection,
++	.get_selection		= SP7_OP(ov8865_get_selection),
++	.set_selection		= SP7_OP(ov8865_get_selection),
+ 	.get_frame_interval	= ov8865_get_frame_interval,
+ 	.set_frame_interval	= ov8865_get_frame_interval,
+ };
